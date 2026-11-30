@@ -219,7 +219,7 @@ fn arrow_fixture_accepts_empty_and_zero_column_batches() {
 fn arrow_fixture_accepts_semantically_equivalent_repeated_schema() {
     let schema = Arc::new(Schema::new_with_metadata(
         vec![Field::new("value", DataType::Int64, true)],
-        [("schema-key".to_owned(), "schema-value".to_owned())].into(),
+        [("schema-key".to_owned(), "schema-value".to_owned())],
     ));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -241,7 +241,7 @@ fn arrow_fixture_accepts_semantically_equivalent_repeated_schema() {
 
     let metadata_mismatch = Arc::new(Schema::new_with_metadata(
         vec![Field::new("value", DataType::Int64, true)],
-        [("schema-key".to_owned(), "different-value".to_owned())].into(),
+        [("schema-key".to_owned(), "different-value".to_owned())],
     ));
     assert_eq!(
         SerializedRows::from_response(

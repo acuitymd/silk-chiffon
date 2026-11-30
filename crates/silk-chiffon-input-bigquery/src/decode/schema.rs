@@ -34,7 +34,8 @@ impl SessionSchema {
             .header_as_schema()
             .ok_or_else(|| DecodeError::new(DecodeErrorKind::InvalidFlatbuffer))?;
         validate_schema(ipc_schema)?;
-        let schema = ipc::convert::fb_to_schema(ipc_schema);
+        let schema = ipc::convert::try_fb_to_schema(ipc_schema)
+            .map_err(|_| DecodeError::new(DecodeErrorKind::InvalidArrowSchema))?;
         Ok(Self {
             schema: Arc::new(schema),
         })

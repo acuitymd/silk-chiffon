@@ -53,9 +53,8 @@ use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
-#[allow(deprecated)]
 use parquet::arrow::arrow_writer::{
-    ArrowColumnChunk, ArrowWriterOptions, compute_leaves, get_column_writers,
+    ArrowColumnChunk, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
@@ -497,8 +496,17 @@ async fn encode_row_group(
         num_rows,
     )?);
 
-    #[allow(deprecated)]
-    let column_writers = get_column_writers(&encoding.parquet_schema, &props, &encoding.schema)?;
+    // parquet only builds column writers from a file writer's properties, and this row group's
+    // differ from the real file writer's base properties, so a throwaway writer carries them.
+    // The row group index only feeds encryption, which is off.
+    let props_carrier = SerializedFileWriter::new(
+        std::io::sink(),
+        encoding.parquet_schema.root_schema_ptr(),
+        props,
+    )?;
+    let column_writers =
+        ArrowRowGroupWriterFactory::try_new(&props_carrier, Arc::clone(&encoding.schema))?
+            .create_column_writers(0)?;
     let num_columns = column_writers.len();
 
     let mut leaves_per_column: Vec<Vec<_>> = (0..num_columns).map(|_| Vec::new()).collect();

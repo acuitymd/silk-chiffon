@@ -169,7 +169,7 @@ impl TableProvider for ExactFileTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         // Inexact pushdown retains a FilterExec. DataFusion's physical
         // optimizer converts that predicate and passes it to FileSource.
         _filters: &[Expr],
@@ -181,7 +181,7 @@ impl TableProvider for ExactFileTableProvider {
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
             .with_file_group(self.files.clone().into())
             .with_statistics(self.statistics.clone())
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(limit)
             .with_output_ordering(self.output_ordering.clone())
             .with_expr_adapter(self.expression_adapter_factory.clone())
@@ -222,7 +222,7 @@ mod tests {
             .statistics(Statistics::new_unknown(&arrow::datatypes::Schema::empty()))
             .output_ordering(Vec::new())
             .format(Arc::new(
-                datafusion::datasource::file_format::arrow::ArrowFormat,
+                datafusion::datasource::file_format::arrow::ArrowFormat::default(),
             ))
             .build()
             .unwrap_err();

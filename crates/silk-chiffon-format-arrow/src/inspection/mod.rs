@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io::Write, sync::Arc};
+use std::{collections::BTreeMap, io::Write, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use arrow::{
@@ -42,7 +42,7 @@ pub(crate) struct Inspector {
     num_rows: Option<u64>,
     num_batches: Option<usize>,
     batches: Option<Vec<BatchSummary>>,
-    custom_metadata: HashMap<String, String>,
+    custom_metadata: BTreeMap<String, String>,
     location: String,
 }
 
@@ -72,7 +72,7 @@ impl Inspector {
             handle.url().as_str(),
         )
         .await?;
-        let custom_metadata = layout.schema.metadata().clone();
+        let custom_metadata = layout.schema.metadata().clone().into();
         if !count_rows {
             return Ok(Self {
                 schema: Arc::clone(&layout.schema),
@@ -153,7 +153,7 @@ impl Inspector {
         let schema = decoder
             .schema()
             .context("Arrow IPC stream ended before its schema")?;
-        let custom_metadata = schema.metadata().clone();
+        let custom_metadata = schema.metadata().clone().into();
         let num_rows = if count_rows {
             Some(
                 batches
