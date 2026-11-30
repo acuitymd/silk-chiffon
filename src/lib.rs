@@ -497,6 +497,22 @@ pub(crate) enum PartitionStrategy {
     NosortEvict,
 }
 
+/// How partition values are escaped where `--to-many` interpolates them.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub(crate) enum PartitionEscaping {
+    /// Percent-encode the characters Hive escapes, control characters and `"#%'*/:=?\{[]^`,
+    /// and every non-ASCII byte. A null or empty value becomes `__HIVE_DEFAULT_PARTITION__`.
+    #[default]
+    Hive,
+    /// Escape values the way DuckDB 2.0's `COPY ... (PARTITION_BY ...)` does: percent-encode
+    /// every byte except `A-Z`, `a-z`, `0-9`, and `_-.~`. A null value becomes
+    /// `__HIVE_DEFAULT_PARTITION__` and an empty value stays empty. A value that escapes to
+    /// `__HIVE_DEFAULT_PARTITION__`, ignoring letter case, also has its first character
+    /// encoded, so it does not share the null value's directory.
+    Duckdb,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SortSpec {
     pub(crate) columns: Vec<SortColumn>,
@@ -887,6 +903,19 @@ struct TransformArgs {
     #[arg(long, requires = "by", help_heading = "Partitioning")]
     pub max_open_partitions: Option<usize>,
 
+    /// How to escape partition values in --to-many paths.
+    ///
+    /// `{{ column | raw }}` leaves a value unescaped, but a null value still becomes
+    /// `__HIVE_DEFAULT_PARTITION__`, and with `hive` so does an empty one.
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        requires = "to_many",
+        help_heading = "Partitioning"
+    )]
+    pub partition_escaping: PartitionEscaping,
+
     /// List the output files after creation (only with --to-many).
     #[arg(
         long,
@@ -949,6 +978,7 @@ pub struct TransformCommand {
     by: Option<String>,
     partition_strategy: PartitionStrategy,
     max_open_partitions: Option<usize>,
+    partition_escaping: PartitionEscaping,
     list_outputs: Option<PresentationMode>,
     list_outputs_file: Option<Utf8PathBuf>,
     output_hash: silk_chiffon_storage::HashAlgorithms,
@@ -1004,6 +1034,7 @@ impl TransformCommand {
             by,
             partition_strategy,
             max_open_partitions,
+            partition_escaping,
             list_outputs,
             list_outputs_file,
             output_hash,
@@ -1042,6 +1073,7 @@ impl TransformCommand {
             by,
             partition_strategy,
             max_open_partitions,
+            partition_escaping,
             list_outputs,
             list_outputs_file,
             output_hash: output_hash.into_iter().collect(),

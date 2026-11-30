@@ -183,6 +183,24 @@ silk-chiffon transform --from events.arrow \
   --partition-strategy nosort-evict --max-open-partitions 100
 ```
 
+Each value is escaped before it goes into the path. By default, Silk Chiffon percent-encodes the characters Hive escapes: control characters and `"#%'*/:=?\{[]^`. It also percent-encodes every non-ASCII byte, and writes a null or empty value as `__HIVE_DEFAULT_PARTITION__`. `{{ column | raw }}` inserts a value unescaped.
+
+`--partition-escaping duckdb` escapes values the way DuckDB 2.0's `COPY ... (PARTITION_BY ...)` does. Write the `column=` part of each directory in the template yourself:
+
+```bash
+silk-chiffon transform --from events.arrow \
+  --to-many 'events/region={{region}}/data.parquet' --by region \
+  --partition-escaping duckdb
+```
+
+It percent-encodes every byte except ASCII letters and digits and `_-.~`. The value `a b` goes to `region=a%20b`, where Hive escaping writes `region=a b`. A null value goes to `region=__HIVE_DEFAULT_PARTITION__` and an empty string to `region=`. The string `__HIVE_DEFAULT_PARTITION__` goes to `region=%5F_HIVE_DEFAULT_PARTITION__`, so it doesn't share the null value's directory.
+
+In a check against DuckDB 2.0.1, this gave strings, integers, dates, booleans, and decimals the directory names DuckDB gives them. DuckDB read every value back unchanged when `hive_types` named each column's type.
+
+Timestamps and some doubles still get names DuckDB doesn't write, because Silk Chiffon formats them as Arrow does. It formats a timestamp as `2024-01-15T10:30:00` where DuckDB has `2024-01-15 10:30:00`, and doubles as `1e16`, `0.00001`, and `NaN` where DuckDB has `1e+16`, `1e-05`, and `nan`. DuckDB reads either form back as the same value.
+
+Older DuckDB releases read two values differently. DuckDB 1.5.6 read the string `NULL` back as null. DuckDB 1.4.5 did too, and also read a null value back as the string `__HIVE_DEFAULT_PARTITION__`.
+
 Object uploads use a 10 MiB adaptive single-put threshold and multipart part size by default, with at most eight multipart part requests in flight across the command. Tune these with `--object-store-upload-part-size` and `--object-store-max-in-flight-parts`.
 
 Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of them, so Cloud Storage rejects a request whose bytes don't match it.

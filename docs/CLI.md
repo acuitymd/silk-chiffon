@@ -186,6 +186,18 @@ Examples:
     Like nosort-multi but caps the number of simultaneously open partition writers. When the cap is hit, the least-recently-written partition is finalized. If that partition reappears, `file_number` advances and the complete template is rendered again. Requires a direct unconditional `{{ file_number }}` interpolation in `--to-many`. Best for high-cardinality partitions where sorting is too expensive. Per-writer concurrency is minimized (sequential encoding) since parallelism comes from having many partition writers active simultaneously
 
 - `--max-open-partitions <MAX_OPEN_PARTITIONS>` — Maximum number of partition output sinks to keep open simultaneously. When this limit is reached, the least-recently-written partition is finalized. Only used with --partition-strategy=nosort-evict. Defaults to 100
+- `--partition-escaping <PARTITION_ESCAPING>` — How to escape partition values in --to-many paths.
+
+  `{{ column | raw }}` leaves a value unescaped, but a null value still becomes `__HIVE_DEFAULT_PARTITION__`, and with `hive` so does an empty one.
+
+  Default value: `hive`
+
+  Possible values:
+  - `hive`:
+    Percent-encode the characters Hive escapes, control characters and `"#%'*/:=?\{[]^`, and every non-ASCII byte. A null or empty value becomes `__HIVE_DEFAULT_PARTITION__`
+  - `duckdb`:
+    Escape values the way DuckDB 2.0's `COPY ... (PARTITION_BY ...)` does: percent-encode every byte except `A-Z`, `a-z`, `0-9`, and `_-.~`. A null value becomes `__HIVE_DEFAULT_PARTITION__` and an empty value stays empty. A value that escapes to `__HIVE_DEFAULT_PARTITION__`, ignoring letter case, also has its first character encoded, so it does not share the null value's directory
+
 - `-l`, `--list-outputs <LIST_OUTPUTS>` — List the output files after creation (only with --to-many)
 
   Possible values:

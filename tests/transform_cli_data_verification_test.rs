@@ -287,6 +287,36 @@ fn test_partition() {
 }
 
 #[test]
+fn test_partition_duckdb_escaping() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_template = temp_dir.path().join("name={{name}}/data.arrow");
+
+    let batch = TestBatch::simple_with(&[1, 2, 3], &["a b", "a/b", "a b"]);
+    TestFile::write_arrow_batch(&input, &batch);
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to-many",
+            output_template.to_str().unwrap(),
+            "--by",
+            "name",
+            "--partition-escaping",
+            "duckdb",
+        ])
+        .assert()
+        .success();
+
+    let spaced = TestFile::read_arrow(&temp_dir.path().join("name=a%20b/data.arrow"));
+    assert_eq!(TestExtract::i32_all(&spaced, "id"), vec![1, 3]);
+    let slashed = TestFile::read_arrow(&temp_dir.path().join("name=a%2Fb/data.arrow"));
+    assert_eq!(TestExtract::i32_all(&slashed, "id"), vec![2]);
+}
+
+#[test]
 fn test_partition_to_parquet() {
     let temp_dir = TempDir::new().unwrap();
     let input = temp_dir.path().join("input.arrow");

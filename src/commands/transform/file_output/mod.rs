@@ -23,7 +23,9 @@ use silk_chiffon_storage::{
 };
 use tokio::task::JoinSet;
 
-use crate::{PartitionStrategy, commands::transform::projection::project_stream};
+use crate::{
+    PartitionEscaping, PartitionStrategy, commands::transform::projection::project_stream,
+};
 
 use partition_runs::{
     PartitionRunStream, PartitionValues, partition_key, partition_values_equal,
@@ -45,6 +47,7 @@ pub(super) enum FileOutputRequest {
         partition_fields: Vec<String>,
         strategy: PartitionStrategy,
         max_open_partitions: Option<usize>,
+        escaping: PartitionEscaping,
         memory_budget: usize,
         exclude_columns: Vec<String>,
         create_dirs: bool,
@@ -111,6 +114,7 @@ impl<'a> FileOutputBinder<'a> {
                 partition_fields,
                 strategy,
                 max_open_partitions,
+                escaping,
                 memory_budget,
                 exclude_columns,
                 create_dirs,
@@ -125,7 +129,7 @@ impl<'a> FileOutputBinder<'a> {
                     );
                 }
 
-                let template = OutputTargetTemplate::new(pattern.clone())
+                let template = OutputTargetTemplate::new(pattern.clone(), escaping)
                     .with_context(|| format!("invalid file output template {pattern:?}"))?;
                 let mut referenced_fields = template
                     .referenced_fields()
@@ -1021,7 +1025,11 @@ mod tests {
             storage: silk_chiffon_test_support::local_storage_session(),
             sink_binding: Arc::new(ScriptedSinkBinding { state }),
             partition_fields: vec!["category".to_owned()],
-            template: OutputTargetTemplate::new(pattern.to_string_lossy().into_owned()).unwrap(),
+            template: OutputTargetTemplate::new(
+                pattern.to_string_lossy().into_owned(),
+                PartitionEscaping::Hive,
+            )
+            .unwrap(),
             exclude_columns: Vec::new(),
             preparation: OutputPreparation::new(ExistingOutput::Allow, false),
         }

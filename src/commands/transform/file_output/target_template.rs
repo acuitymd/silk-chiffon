@@ -2,11 +2,12 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 use arrow::util::display::{ArrayFormatter, FormatOptions};
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use silk_chiffon_storage::{Location, LocationInput};
 use url::Url;
 
 use super::partition_runs::PartitionValues;
+use crate::PartitionEscaping;
 
 const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
@@ -25,6 +26,13 @@ const HIVE_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'[')
     .add(b']')
     .add(b'^');
+
+// DuckDB's StringUtil::URLEncode, which its hive partitioning uses for each value
+const DUCKDB_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'_')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'~');
 
 enum OutputEnvelope {
     Bare { absolute: bool },
@@ -46,10 +54,11 @@ pub(super) struct OutputTargetTemplate {
     segments: Vec<Segment>,
     object_path_template: String,
     envelope: OutputEnvelope,
+    escaping: PartitionEscaping,
 }
 
 impl OutputTargetTemplate {
-    pub(super) fn new(pattern: impl Into<String>) -> Result<Self> {
+    pub(super) fn new(pattern: impl Into<String>, escaping: PartitionEscaping) -> Result<Self> {
         let pattern = pattern.into();
         let (envelope, object_path_template) = parse_envelope(&pattern)?;
         let segments = parse_segments(&object_path_template)
@@ -59,6 +68,7 @@ impl OutputTargetTemplate {
             segments,
             object_path_template,
             envelope,
+            escaping,
         })
     }
 
@@ -123,26 +133,31 @@ impl OutputTargetTemplate {
                 Segment::Field { name, raw } => (name, *raw),
             };
             let value = if name == "file_number" {
-                file_number
-                    .ok_or_else(|| anyhow!("file_number is only set for nosort-evict output"))?
-                    .to_string()
+                Some(
+                    file_number
+                        .ok_or_else(|| anyhow!("file_number is only set for nosort-evict output"))?
+                        .to_string(),
+                )
             } else {
                 let column = values
                     .get(name)
                     .ok_or_else(|| anyhow!("output target template field {name:?} has no value"))?;
-                ArrayFormatter::try_new(
-                    column,
-                    &FormatOptions::default().with_null(HIVE_DEFAULT_PARTITION),
-                )?
-                .value(0)
-                .to_string()
+                if column.logical_nulls().is_some_and(|nulls| nulls.is_null(0)) {
+                    None
+                } else {
+                    Some(
+                        ArrayFormatter::try_new(
+                            column,
+                            &FormatOptions::default().with_null(HIVE_DEFAULT_PARTITION),
+                        )?
+                        .value(0)
+                        .to_string(),
+                    )
+                }
             };
-            let text = if !raw {
-                hive_escape_path(&value)
-            } else if value.is_empty() {
-                HIVE_DEFAULT_PARTITION.to_owned()
-            } else {
-                value
+            let text = match value {
+                Some(value) => escape_value(self.escaping, value, raw),
+                None => HIVE_DEFAULT_PARTITION.to_owned(),
             };
             if protects_percent_encoding {
                 rendered.push_str(&text.replace('%', "%25"));
@@ -305,11 +320,22 @@ fn validate_object_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn hive_escape_path(path: &str) -> String {
-    if path.is_empty() {
-        return HIVE_DEFAULT_PARTITION.to_owned();
+fn escape_value(escaping: PartitionEscaping, value: String, raw: bool) -> String {
+    match escaping {
+        PartitionEscaping::Hive if value.is_empty() => HIVE_DEFAULT_PARTITION.to_owned(),
+        PartitionEscaping::Hive | PartitionEscaping::Duckdb if raw => value,
+        PartitionEscaping::Hive => percent_encode(value.as_bytes(), HIVE_ENCODE_SET).to_string(),
+        PartitionEscaping::Duckdb => {
+            let escaped = percent_encode(value.as_bytes(), DUCKDB_ENCODE_SET).to_string();
+            // DuckDB's HivePartitioning::EscapeValue: a value that reads as the null directory's
+            // name, in any case, gets its first character encoded so it keeps a directory of its own
+            if escaped.eq_ignore_ascii_case(HIVE_DEFAULT_PARTITION) {
+                format!("%{:02X}{}", escaped.as_bytes()[0], &escaped[1..])
+            } else {
+                escaped
+            }
+        }
     }
-    percent_encode(path.as_bytes(), HIVE_ENCODE_SET).to_string()
 }
 
 #[derive(Clone, Copy)]
@@ -379,7 +405,7 @@ mod tests {
 
     impl TestOutputTargetTemplate {
         fn new(pattern: String) -> Self {
-            Self(OutputTargetTemplate::new(pattern).unwrap())
+            Self(OutputTargetTemplate::new(pattern, PartitionEscaping::Hive).unwrap())
         }
 
         fn render_path(&self, values: &PartitionValues) -> String {
@@ -398,6 +424,7 @@ mod tests {
     fn output_target_template_fixes_url_envelope_and_encodes_hive_bytes() {
         let template = OutputTargetTemplate::new(
             "memory://bucket/root/{{region}}.parquet?version=one".to_owned(),
+            PartitionEscaping::Hive,
         )
         .unwrap();
         let mut values = HashMap::new();
@@ -418,8 +445,11 @@ mod tests {
 
     #[test]
     fn raw_values_may_add_valid_hierarchy_but_not_dot_segments() {
-        let template =
-            OutputTargetTemplate::new("out/{{region|raw}}/data.parquet".to_owned()).unwrap();
+        let template = OutputTargetTemplate::new(
+            "out/{{region|raw}}/data.parquet".to_owned(),
+            PartitionEscaping::Hive,
+        )
+        .unwrap();
         let mut values = HashMap::new();
         values.insert(
             "region".to_owned(),
@@ -437,6 +467,93 @@ mod tests {
         assert!(template.render(&values, None).is_err());
     }
 
+    fn single_value(value: Option<&str>) -> PartitionValues {
+        let mut values = HashMap::new();
+        values.insert(
+            "v".to_owned(),
+            Arc::new(StringArray::from(vec![value])) as _,
+        );
+        values
+    }
+
+    #[test]
+    fn duckdb_escaping_matches_duckdb_partition_directories() {
+        // each value with the directory name DuckDB 2.0.1 gives it, from
+        // `SELECT hive_partition_component('v', value)` with the `v=` removed
+        let cases = [
+            ("plain", "plain"),
+            ("a b", "a%20b"),
+            ("a/b", "a%2Fb"),
+            ("a+b", "a%2Bb"),
+            ("a=b", "a%3Db"),
+            ("100%", "100%25"),
+            ("a%20b", "a%2520b"),
+            ("é", "%C3%A9"),
+            ("~._-", "~._-"),
+            ("a,b;c", "a%2Cb%3Bc"),
+            ("q?x#y", "q%3Fx%23y"),
+            ("'\"", "%27%22"),
+            ("a\\b", "a%5Cb"),
+            ("{[^]}", "%7B%5B%5E%5D%7D"),
+            ("*:", "%2A%3A"),
+            ("!$&()@|<>`", "%21%24%26%28%29%40%7C%3C%3E%60"),
+            ("tab\there", "tab%09here"),
+            ("NULL", "NULL"),
+            ("null", "null"),
+            ("__HIVE_DEFAULT_PARTITION__", "%5F_HIVE_DEFAULT_PARTITION__"),
+            ("__hive_default_partition__", "%5F_hive_default_partition__"),
+            ("_x", "_x"),
+            ("", ""),
+        ];
+        let template =
+            OutputTargetTemplate::new("out/v={{v}}/data.parquet", PartitionEscaping::Duckdb)
+                .unwrap();
+        for (value, expected) in cases {
+            assert_eq!(
+                bare_path(template.render(&single_value(Some(value)), None).unwrap()),
+                format!("out/v={expected}/data.parquet"),
+                "value {value:?}"
+            );
+        }
+        assert_eq!(
+            bare_path(template.render(&single_value(None), None).unwrap()),
+            "out/v=__HIVE_DEFAULT_PARTITION__/data.parquet"
+        );
+    }
+
+    #[test]
+    fn duckdb_raw_values_keep_empty_strings_and_the_null_directory() {
+        let template =
+            OutputTargetTemplate::new("out/v={{v | raw}}/data.parquet", PartitionEscaping::Duckdb)
+                .unwrap();
+        let render = |value| bare_path(template.render(&single_value(value), None).unwrap());
+        assert_eq!(render(Some("a/b")), "out/v=a/b/data.parquet");
+        assert_eq!(render(Some("")), "out/v=/data.parquet");
+        assert_eq!(
+            render(None),
+            "out/v=__HIVE_DEFAULT_PARTITION__/data.parquet"
+        );
+    }
+
+    #[test]
+    fn duckdb_escaped_values_stay_escaped_in_url_object_keys() {
+        let template = OutputTargetTemplate::new(
+            "memory://bucket/root/v={{v}}/data.parquet",
+            PartitionEscaping::Duckdb,
+        )
+        .unwrap();
+        let LocationInput::Url(rendered) =
+            template.render(&single_value(Some("a b")), None).unwrap()
+        else {
+            panic!("explicit URL template rendered as bare path");
+        };
+        // the object key is root/v=a%20b/data.parquet, and the URL encodes its %
+        assert_eq!(
+            rendered.url().as_str(),
+            "memory://bucket/root/v=a%2520b/data.parquet"
+        );
+    }
+
     #[test]
     fn bare_template_treats_a_hash_as_object_path_text() {
         let template = TestOutputTargetTemplate::new("out/#/{{region}}.parquet".to_owned());
@@ -450,15 +567,25 @@ mod tests {
 
     #[test]
     fn file_number_requires_direct_unconditional_interpolation() {
-        OutputTargetTemplate::new("out/{{region}}_{{ file_number }}.parquet".to_owned())
-            .unwrap()
-            .require_file_number()
-            .unwrap();
+        OutputTargetTemplate::new(
+            "out/{{region}}_{{ file_number }}.parquet".to_owned(),
+            PartitionEscaping::Hive,
+        )
+        .unwrap()
+        .require_file_number()
+        .unwrap();
 
-        let raw =
-            OutputTargetTemplate::new("out/{{ file_number | raw }}.parquet".to_owned()).unwrap();
+        let raw = OutputTargetTemplate::new(
+            "out/{{ file_number | raw }}.parquet".to_owned(),
+            PartitionEscaping::Hive,
+        )
+        .unwrap();
         assert!(raw.require_file_number().is_err());
-        let missing = OutputTargetTemplate::new("out/{{ region }}.parquet".to_owned()).unwrap();
+        let missing = OutputTargetTemplate::new(
+            "out/{{ region }}.parquet".to_owned(),
+            PartitionEscaping::Hive,
+        )
+        .unwrap();
         assert!(missing.require_file_number().is_err());
     }
 
@@ -476,7 +603,7 @@ mod tests {
             "out/{{ region }.parquet",
         ] {
             assert!(
-                OutputTargetTemplate::new(pattern.to_owned()).is_err(),
+                OutputTargetTemplate::new(pattern.to_owned(), PartitionEscaping::Hive).is_err(),
                 "{pattern}"
             );
         }
@@ -503,15 +630,21 @@ mod tests {
     #[test]
     fn static_extension_requires_a_literal_terminal_extension() {
         assert_eq!(
-            OutputTargetTemplate::new("out/{{region}}_{{file_number}}.parquet".to_owned())
-                .unwrap()
-                .static_extension(),
+            OutputTargetTemplate::new(
+                "out/{{region}}_{{file_number}}.parquet".to_owned(),
+                PartitionEscaping::Hive
+            )
+            .unwrap()
+            .static_extension(),
             Some("parquet")
         );
         assert_eq!(
-            OutputTargetTemplate::new("out/{{region}}.{{ format }}".to_owned())
-                .unwrap()
-                .static_extension(),
+            OutputTargetTemplate::new(
+                "out/{{region}}.{{ format }}".to_owned(),
+                PartitionEscaping::Hive
+            )
+            .unwrap()
+            .static_extension(),
             None
         );
     }
