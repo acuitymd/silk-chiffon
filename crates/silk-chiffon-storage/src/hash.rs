@@ -20,7 +20,7 @@ pub enum HashAlgorithm {
 }
 
 impl HashAlgorithm {
-    /// Every algorithm, in report order.
+    /// Every algorithm, in declaration order: md5, crc32c, sha1, sha256.
     pub const ALL: [Self; 4] = [Self::Md5, Self::Crc32c, Self::Sha1, Self::Sha256];
 
     /// Returns the lowercase name used on the command line and in reports.
@@ -56,7 +56,7 @@ impl HashAlgorithms {
         self.0 == 0
     }
 
-    /// Returns the selected algorithms in report order.
+    /// Returns the selected algorithms in declaration order.
     pub fn iter(self) -> impl Iterator<Item = HashAlgorithm> {
         HashAlgorithm::ALL
             .into_iter()
@@ -74,12 +74,12 @@ impl FromIterator<HashAlgorithm> for HashAlgorithms {
     }
 }
 
-/// Lowercase hexadecimal digests of one object, in report order.
+/// Lowercase hexadecimal digests of one object, in [`HashAlgorithm`] declaration order.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ObjectDigests(Vec<(HashAlgorithm, String)>);
 
 impl ObjectDigests {
-    /// Returns each computed digest with its algorithm, in report order.
+    /// Returns each computed digest with its algorithm, in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = (HashAlgorithm, &str)> {
         self.0
             .iter()
