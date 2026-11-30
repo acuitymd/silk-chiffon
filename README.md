@@ -185,6 +185,18 @@ silk-chiffon transform --from events.arrow \
 
 Object uploads use a 10 MiB adaptive single-put threshold and multipart part size by default, with at most eight multipart part requests in flight across the command. Tune these with `--object-store-upload-part-size` and `--object-store-max-in-flight-parts`.
 
+Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of them, so Cloud Storage rejects a request whose bytes don't match it.
+
+`--list-outputs json` or `--list-outputs text` lists each file written, with its partition values, row count, and size in bytes (`bytes_written` in JSON). `--output-hash` adds digests of each file under `hashes`, and takes any of `md5`, `crc32c`, `sha1`, and `sha256`. The digests are computed from the bytes as they are written, so nothing has to read the files back:
+
+```bash
+silk-chiffon transform --from events.arrow \
+  --to-many 'by-date/{{year}}/{{month}}.parquet' --by year,month \
+  --list-outputs json --output-hash md5,crc32c
+```
+
+Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base64, and keeps no MD5 for an object uploaded in parts, which is any object of at least `--object-store-upload-part-size`. To compare such an object with Cloud Storage's own metadata, use `crc32c`.
+
 ### Reshape with SQL
 
 `--query` runs a DataFusion query over the input, which is registered as a table named `data`. Filter it, or re-cast a column's type and keep the rest:
