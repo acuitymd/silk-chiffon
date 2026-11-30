@@ -806,6 +806,78 @@ async fn object_upload_completes_small_puts_and_aborts_unfinished_output() {
 }
 
 #[tokio::test]
+async fn hashed_multipart_upload_with_one_part_slot_matches_its_bytes() {
+    use md5::Digest as _;
+
+    // one slot: a part whose slot the hashing lanes never gave back would hang the next part
+    let storage = session(&[
+        "output-test",
+        "--object-store-upload-part-size",
+        "3MiB",
+        "--object-store-max-in-flight-parts",
+        "1",
+    ]);
+    let location = unique_location("hashed-multipart");
+    let handle = storage
+        .prepare_output_target(
+            &location,
+            &OutputPreparation::new(ExistingOutput::Allow, false)
+                .with_hashes(HashAlgorithm::ALL.into_iter().collect()),
+        )
+        .await
+        .unwrap();
+    let path = handle.object_path().clone();
+    let store = handle.object_store();
+    let mut upload = ObjectUpload::new(handle);
+
+    // small chunks that are copied together, and large ones that cross part boundaries
+    let chunk_sizes = [100 << 10; 15]
+        .into_iter()
+        .chain([5 << 19, 10, 4 << 20, 700 << 10]);
+    let mut expected = Vec::new();
+    let mut chunks = Vec::new();
+    for size in chunk_sizes {
+        let chunk: Vec<u8> = (expected.len()..expected.len() + size)
+            .map(|offset| u8::try_from(offset % 251).unwrap())
+            .collect();
+        expected.extend_from_slice(&chunk);
+        chunks.push(Bytes::from(chunk));
+    }
+    let object = tokio::time::timeout(Duration::from_secs(30), async {
+        for chunk in chunks {
+            upload.write(chunk).await.unwrap();
+        }
+        upload.complete().await.unwrap()
+    })
+    .await
+    .expect("hashing lanes give part slots back");
+
+    assert_eq!(object.bytes_written(), expected.len() as u64);
+    let hex =
+        |digest: &[u8]| -> String { digest.iter().map(|byte| format!("{byte:02x}")).collect() };
+    assert_eq!(
+        object.digests().get(HashAlgorithm::Md5),
+        Some(hex(&md5::Md5::digest(&expected)).as_str())
+    );
+    assert_eq!(
+        object.digests().get(HashAlgorithm::Crc32c),
+        Some(hex(&crc32c::crc32c(&expected).to_be_bytes()).as_str())
+    );
+    assert_eq!(
+        object.digests().get(HashAlgorithm::Sha1),
+        Some(hex(&sha1::Sha1::digest(&expected)).as_str())
+    );
+    assert_eq!(
+        object.digests().get(HashAlgorithm::Sha256),
+        Some(hex(&sha2::Sha256::digest(&expected)).as_str())
+    );
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        Bytes::from(expected)
+    );
+}
+
+#[tokio::test]
 async fn object_upload_uses_single_put_below_threshold_and_multipart_at_threshold() {
     let storage = controlled_session(&[
         "output-test",

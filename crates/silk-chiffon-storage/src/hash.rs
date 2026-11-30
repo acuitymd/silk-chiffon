@@ -1,9 +1,17 @@
 //! Sizes and digests of the bytes an object upload writes.
 
+use std::sync::Arc;
+
+use bytes::Bytes;
 use clap::ValueEnum;
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc},
+    task::{self, JoinError},
+};
+use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
 /// A digest an object upload can compute over every byte it writes.
@@ -141,54 +149,168 @@ impl UploadedObject {
 }
 
 /// Running size and selected digests of one object's bytes, fed in write order.
+///
+/// Each selected digest has its own lane: a task that takes the object's
+/// segments in write order and hashes them on Tokio's blocking pool. The
+/// digests run in parallel with each other and with the upload, and no runtime
+/// worker waits on them. A lane keeps every segment it is given, and every part
+/// slot passed to [`Self::hold`], until it has hashed everything queued before
+/// it, so a part stays counted against its slot until it is both uploaded and
+/// hashed.
 #[derive(Default)]
 pub(crate) struct ObjectHasher {
+    algorithms: HashAlgorithms,
     bytes: u64,
-    md5: Option<Md5>,
-    crc32c: Option<u32>,
-    sha1: Option<Sha1>,
-    sha256: Option<Sha256>,
+    lanes: Vec<Lane>,
 }
 
 impl ObjectHasher {
     pub(crate) fn new(algorithms: HashAlgorithms) -> Self {
         Self {
+            algorithms,
             bytes: 0,
-            md5: algorithms.contains(HashAlgorithm::Md5).then(Md5::new),
-            crc32c: algorithms.contains(HashAlgorithm::Crc32c).then_some(0),
-            sha1: algorithms.contains(HashAlgorithm::Sha1).then(Sha1::new),
-            sha256: algorithms.contains(HashAlgorithm::Sha256).then(Sha256::new),
+            lanes: Vec::new(),
         }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
-        self.bytes += bytes.len() as u64;
-        if let Some(md5) = &mut self.md5 {
-            md5.update(bytes);
+    /// Counts `segment` and queues it for every lane.
+    pub(crate) fn update(&mut self, segment: &Bytes) {
+        self.bytes += segment.len() as u64;
+        if self.algorithms.is_empty() {
+            return;
         }
-        if let Some(crc) = &mut self.crc32c {
-            *crc = crc32c::crc32c_append(*crc, bytes);
+        if self.lanes.is_empty() {
+            self.lanes = self.algorithms.iter().map(Lane::start).collect();
         }
-        if let Some(sha1) = &mut self.sha1 {
-            sha1.update(bytes);
-        }
-        if let Some(sha256) = &mut self.sha256 {
-            sha256.update(bytes);
+        for lane in &self.lanes {
+            lane.send(LaneItem::Segment(segment.clone()));
         }
     }
 
-    pub(crate) fn finish(self, url: Url) -> UploadedObject {
-        let digests = [
-            self.md5
-                .map(|md5| (HashAlgorithm::Md5, hex(&md5.finalize()))),
-            self.crc32c
-                .map(|crc| (HashAlgorithm::Crc32c, hex(&crc.to_be_bytes()))),
-            self.sha1
-                .map(|sha1| (HashAlgorithm::Sha1, hex(&sha1.finalize()))),
-            self.sha256
-                .map(|sha256| (HashAlgorithm::Sha256, hex(&sha256.finalize()))),
-        ];
-        UploadedObject::new(url, self.bytes, digests.into_iter().flatten().collect())
+    /// Keeps `slot` until every lane has hashed the bytes queued before it.
+    pub(crate) fn hold(&self, slot: &Arc<OwnedSemaphorePermit>) {
+        for lane in &self.lanes {
+            lane.send(LaneItem::Hold(Arc::clone(slot)));
+        }
+    }
+
+    /// Waits for every lane and describes the object.
+    pub(crate) async fn finish(self, url: Url) -> Result<UploadedObject, JoinError> {
+        let mut digests = Vec::with_capacity(self.lanes.len());
+        if self.lanes.is_empty() {
+            digests.extend(
+                self.algorithms
+                    .iter()
+                    .map(|algorithm| (algorithm, RunningDigest::new(algorithm).finish())),
+            );
+        }
+        for lane in self.lanes {
+            digests.push((lane.algorithm, lane.finish().await?));
+        }
+        Ok(UploadedObject::new(
+            url,
+            self.bytes,
+            digests.into_iter().collect(),
+        ))
+    }
+}
+
+/// Segments a lane hashes per trip to the blocking pool, at most.
+const LANE_BATCH: usize = 64;
+
+struct Lane {
+    algorithm: HashAlgorithm,
+    // unbounded: every item is memory the upload already holds and counts
+    items: mpsc::UnboundedSender<LaneItem>,
+    task: AbortOnDropHandle<Result<String, JoinError>>,
+}
+
+enum LaneItem {
+    Segment(Bytes),
+    Hold(
+        #[expect(dead_code, reason = "kept only so dropping it releases the slot")]
+        Arc<OwnedSemaphorePermit>,
+    ),
+}
+
+impl Lane {
+    fn start(algorithm: HashAlgorithm) -> Self {
+        let (items, receiver) = mpsc::unbounded_channel();
+        Self {
+            algorithm,
+            items,
+            task: AbortOnDropHandle::new(tokio::spawn(run_lane(
+                RunningDigest::new(algorithm),
+                receiver,
+            ))),
+        }
+    }
+
+    fn send(&self, item: LaneItem) {
+        // a lane stops early only when its task failed, which finish reports
+        let _ = self.items.send(item);
+    }
+
+    async fn finish(self) -> Result<String, JoinError> {
+        drop(self.items);
+        self.task.await?
+    }
+}
+
+async fn run_lane(
+    mut digest: RunningDigest,
+    mut items: mpsc::UnboundedReceiver<LaneItem>,
+) -> Result<String, JoinError> {
+    let mut batch = Vec::with_capacity(LANE_BATCH);
+    while items.recv_many(&mut batch, LANE_BATCH).await > 0 {
+        (digest, batch) = task::spawn_blocking(move || {
+            // each item drops once hashed, so a hold is released only after
+            // everything queued before it
+            for item in batch.drain(..) {
+                if let LaneItem::Segment(segment) = item {
+                    digest.update(&segment);
+                }
+            }
+            (digest, batch)
+        })
+        .await?;
+    }
+    Ok(digest.finish())
+}
+
+enum RunningDigest {
+    Md5(Md5),
+    Crc32c(u32),
+    Sha1(Sha1),
+    Sha256(Sha256),
+}
+
+impl RunningDigest {
+    fn new(algorithm: HashAlgorithm) -> Self {
+        match algorithm {
+            HashAlgorithm::Md5 => Self::Md5(Md5::new()),
+            HashAlgorithm::Crc32c => Self::Crc32c(0),
+            HashAlgorithm::Sha1 => Self::Sha1(Sha1::new()),
+            HashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Md5(md5) => md5.update(bytes),
+            Self::Crc32c(crc) => *crc = crc32c::crc32c_append(*crc, bytes),
+            Self::Sha1(sha1) => sha1.update(bytes),
+            Self::Sha256(sha256) => sha256.update(bytes),
+        }
+    }
+
+    fn finish(self) -> String {
+        match self {
+            Self::Md5(md5) => hex(&md5.finalize()),
+            Self::Crc32c(crc) => hex(&crc.to_be_bytes()),
+            Self::Sha1(sha1) => hex(&sha1.finalize()),
+            Self::Sha256(sha256) => hex(&sha256.finalize()),
+        }
     }
 }
 
@@ -210,13 +332,16 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn digests_match_reference_values_across_chunks() {
+    #[tokio::test]
+    async fn digests_match_reference_values_across_chunks() {
         let mut hasher = ObjectHasher::new(HashAlgorithm::ALL.into_iter().collect());
         for chunk in [b"1234".as_slice(), b"5", b"6789"] {
-            hasher.update(chunk);
+            hasher.update(&Bytes::from_static(chunk));
         }
-        let object = hasher.finish(Url::parse("file:///out.bin").unwrap());
+        let object = hasher
+            .finish(Url::parse("file:///out.bin").unwrap())
+            .await
+            .unwrap();
 
         assert_eq!(object.bytes_written(), 9);
         let digests: Vec<_> = object.digests().iter().collect();
@@ -237,11 +362,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unselected_digests_are_absent() {
+    #[tokio::test]
+    async fn unselected_digests_are_absent() {
         let mut hasher = ObjectHasher::new([HashAlgorithm::Sha1].into_iter().collect());
-        hasher.update(b"abc");
-        let object = hasher.finish(Url::parse("file:///out.bin").unwrap());
+        hasher.update(&Bytes::from_static(b"abc"));
+        let object = hasher
+            .finish(Url::parse("file:///out.bin").unwrap())
+            .await
+            .unwrap();
 
         assert_eq!(object.bytes_written(), 3);
         assert_eq!(object.digests().get(HashAlgorithm::Md5), None);
