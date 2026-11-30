@@ -197,6 +197,10 @@ silk-chiffon transform --from events.arrow \
 
 Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base64, and keeps no MD5 for an object uploaded in parts, which is any object of at least `--object-store-upload-part-size`. To compare such an object with Cloud Storage's own metadata, use `crc32c`.
 
+Each digest of a file is computed in write order on one core at a time, and the file completes only once its digests are done. On a 30-vCPU cloud VM with 15 cores, one core computed MD5 at about 0.55 GB/s, SHA-1 and SHA-256 at 1.7 to 1.8 GB/s, and CRC-32C at about 17 GB/s.
+
+With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB.
+
 ### Reshape with SQL
 
 `--query` runs a DataFusion query over the input, which is registered as a table named `data`. Filter it, or re-cast a column's type and keep the rest:
