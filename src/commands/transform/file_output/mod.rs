@@ -668,7 +668,8 @@ async fn finish_sink(
 /// Completing a file means encoding what it still buffers, writing its footer,
 /// and closing it. With hundreds of small files that wait is most of the work,
 /// so the sorted writer hands each finished sink here and goes on to the next
-/// partition. Outputs are reported in the order they were handed over.
+/// partition. The report sorts outputs by location, so the order they finish
+/// in doesn't reach it.
 ///
 /// Each sink completing keeps its own buffers until it is done, as an open sink
 /// does, so as many of them as [`Self::limit_for`] allows are in memory at once
@@ -678,9 +679,8 @@ async fn finish_sink(
 struct FinishingSinks {
     partition_fields: Arc<[String]>,
     limit: usize,
-    tasks: JoinSet<(usize, Result<CompletedFileOutput>)>,
-    completed: Vec<(usize, CompletedFileOutput)>,
-    handed_over: usize,
+    tasks: JoinSet<Result<CompletedFileOutput>>,
+    completed: Vec<CompletedFileOutput>,
 }
 
 impl FinishingSinks {
@@ -702,7 +702,6 @@ impl FinishingSinks {
             limit,
             tasks: JoinSet::new(),
             completed: Vec::new(),
-            handed_over: 0,
         }
     }
 
@@ -715,10 +714,8 @@ impl FinishingSinks {
             Ok(())
         };
         let partition_fields = Arc::clone(&self.partition_fields);
-        let order = self.handed_over;
-        self.handed_over += 1;
         self.tasks
-            .spawn(async move { (order, finish_sink(open, &partition_fields).await) });
+            .spawn(async move { finish_sink(open, &partition_fields).await });
         room
     }
 
@@ -726,15 +723,9 @@ impl FinishingSinks {
         let Some(joined) = self.tasks.join_next().await else {
             return Ok(());
         };
-        let (order, output) = joined.context("a file output task stopped early")?;
-        self.completed.push((order, output?));
+        let output = joined.context("a file output task stopped early")??;
+        self.completed.push(output);
         Ok(())
-    }
-
-    /// The completed outputs in the order they were handed over.
-    fn outputs(mut completed: Vec<(usize, CompletedFileOutput)>) -> Vec<CompletedFileOutput> {
-        completed.sort_unstable_by_key(|(order, _)| *order);
-        completed.into_iter().map(|(_, output)| output).collect()
     }
 
     /// Waits for every sink and reports the outputs.
@@ -744,7 +735,7 @@ impl FinishingSinks {
                 return Err(self.fail(primary, Vec::new()).await);
             }
         }
-        Ok(FileOutputReport::new(Self::outputs(self.completed)))
+        Ok(FileOutputReport::new(self.completed))
     }
 
     /// Builds the failure for `primary`. Sinks already completing run to the
@@ -759,7 +750,7 @@ impl FinishingSinks {
                 cleanup.push(error);
             }
         }
-        FileOutputFailure::new(primary, Self::outputs(self.completed), cleanup)
+        FileOutputFailure::new(primary, self.completed, cleanup)
     }
 }
 
