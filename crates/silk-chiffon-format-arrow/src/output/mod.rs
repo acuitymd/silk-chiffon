@@ -206,14 +206,14 @@ impl DataSink for Sink {
     async fn finish(mut self: Box<Self>) -> Result<SinkCompletion> {
         self.tx.take();
 
-        let (result, url) = self
+        let (result, object) = self
             .task
             .take()
             .context("sink already finished")?
             .finish()
             .await?;
 
-        Ok(SinkCompletion::new(url, [], result.rows_written))
+        Ok(SinkCompletion::new(object, [], result.rows_written))
     }
 
     async fn abort(mut self: Box<Self>) -> Result<()> {

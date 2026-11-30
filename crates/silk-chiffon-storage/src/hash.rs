@@ -1,0 +1,253 @@
+//! Sizes and digests of the bytes an object upload writes.
+
+use clap::ValueEnum;
+use md5::Md5;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+/// A digest an object upload can compute over every byte it writes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, ValueEnum)]
+pub enum HashAlgorithm {
+    /// MD5, 16 bytes.
+    Md5,
+    /// CRC-32C, 4 bytes. Google Cloud Storage keeps one for every object.
+    Crc32c,
+    /// SHA-1, 20 bytes.
+    Sha1,
+    /// SHA-256, 32 bytes.
+    Sha256,
+}
+
+impl HashAlgorithm {
+    /// Every algorithm, in report order.
+    pub const ALL: [Self; 4] = [Self::Md5, Self::Crc32c, Self::Sha1, Self::Sha256];
+
+    /// Returns the lowercase name used on the command line and in reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Md5 => "md5",
+            Self::Crc32c => "crc32c",
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// The digests to compute for each uploaded object.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HashAlgorithms(u8);
+
+impl HashAlgorithms {
+    /// Selects no algorithm.
+    pub const NONE: Self = Self(0);
+
+    /// Returns whether `algorithm` is selected.
+    pub const fn contains(self, algorithm: HashAlgorithm) -> bool {
+        self.0 & algorithm.bit() != 0
+    }
+
+    /// Returns whether no algorithm is selected.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the selected algorithms in report order.
+    pub fn iter(self) -> impl Iterator<Item = HashAlgorithm> {
+        HashAlgorithm::ALL
+            .into_iter()
+            .filter(move |algorithm| self.contains(*algorithm))
+    }
+}
+
+impl FromIterator<HashAlgorithm> for HashAlgorithms {
+    fn from_iter<I: IntoIterator<Item = HashAlgorithm>>(algorithms: I) -> Self {
+        Self(
+            algorithms
+                .into_iter()
+                .fold(0, |bits, algorithm| bits | algorithm.bit()),
+        )
+    }
+}
+
+/// Lowercase hexadecimal digests of one object, in report order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ObjectDigests(Vec<(HashAlgorithm, String)>);
+
+impl ObjectDigests {
+    /// Returns each computed digest with its algorithm, in report order.
+    pub fn iter(&self) -> impl Iterator<Item = (HashAlgorithm, &str)> {
+        self.0
+            .iter()
+            .map(|(algorithm, digest)| (*algorithm, digest.as_str()))
+    }
+
+    /// Returns the digest computed with `algorithm`, if it was selected.
+    pub fn get(&self, algorithm: HashAlgorithm) -> Option<&str> {
+        self.iter()
+            .find_map(|(computed, digest)| (computed == algorithm).then_some(digest))
+    }
+
+    /// Returns whether no digest was computed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<(HashAlgorithm, String)> for ObjectDigests {
+    fn from_iter<I: IntoIterator<Item = (HashAlgorithm, String)>>(digests: I) -> Self {
+        let mut digests: Vec<_> = digests.into_iter().collect();
+        digests.sort_by_key(|(algorithm, _)| *algorithm);
+        Self(digests)
+    }
+}
+
+/// One object an upload made durable, with the size and digests of the bytes it wrote.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedObject {
+    url: Url,
+    bytes_written: u64,
+    digests: ObjectDigests,
+}
+
+impl UploadedObject {
+    /// Describes one durable object.
+    pub fn new(url: Url, bytes_written: u64, digests: ObjectDigests) -> Self {
+        Self {
+            url,
+            bytes_written,
+            digests,
+        }
+    }
+
+    /// Returns the object's canonical URL.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// Returns the object's size in bytes.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Returns the digests selected for the upload.
+    pub fn digests(&self) -> &ObjectDigests {
+        &self.digests
+    }
+}
+
+/// Running size and selected digests of one object's bytes, fed in write order.
+#[derive(Default)]
+pub(crate) struct ObjectHasher {
+    bytes: u64,
+    md5: Option<Md5>,
+    crc32c: Option<u32>,
+    sha1: Option<Sha1>,
+    sha256: Option<Sha256>,
+}
+
+impl ObjectHasher {
+    pub(crate) fn new(algorithms: HashAlgorithms) -> Self {
+        Self {
+            bytes: 0,
+            md5: algorithms.contains(HashAlgorithm::Md5).then(Md5::new),
+            crc32c: algorithms.contains(HashAlgorithm::Crc32c).then_some(0),
+            sha1: algorithms.contains(HashAlgorithm::Sha1).then(Sha1::new),
+            sha256: algorithms.contains(HashAlgorithm::Sha256).then(Sha256::new),
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.bytes += bytes.len() as u64;
+        if let Some(md5) = &mut self.md5 {
+            md5.update(bytes);
+        }
+        if let Some(crc) = &mut self.crc32c {
+            *crc = crc32c::crc32c_append(*crc, bytes);
+        }
+        if let Some(sha1) = &mut self.sha1 {
+            sha1.update(bytes);
+        }
+        if let Some(sha256) = &mut self.sha256 {
+            sha256.update(bytes);
+        }
+    }
+
+    pub(crate) fn finish(self, url: Url) -> UploadedObject {
+        let digests = [
+            self.md5
+                .map(|md5| (HashAlgorithm::Md5, hex(&md5.finalize()))),
+            self.crc32c
+                .map(|crc| (HashAlgorithm::Crc32c, hex(&crc.to_be_bytes()))),
+            self.sha1
+                .map(|sha1| (HashAlgorithm::Sha1, hex(&sha1.finalize()))),
+            self.sha256
+                .map(|sha256| (HashAlgorithm::Sha256, hex(&sha256.finalize()))),
+        ];
+        UploadedObject::new(url, self.bytes, digests.into_iter().flatten().collect())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| {
+            [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 0xf)],
+            ]
+        })
+        .map(char::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_match_reference_values_across_chunks() {
+        let mut hasher = ObjectHasher::new(HashAlgorithm::ALL.into_iter().collect());
+        for chunk in [b"1234".as_slice(), b"5", b"6789"] {
+            hasher.update(chunk);
+        }
+        let object = hasher.finish(Url::parse("file:///out.bin").unwrap());
+
+        assert_eq!(object.bytes_written(), 9);
+        let digests: Vec<_> = object.digests().iter().collect();
+        assert_eq!(
+            digests,
+            [
+                (HashAlgorithm::Md5, "25f9e794323b453885f5181f1b624d0b"),
+                (HashAlgorithm::Crc32c, "e3069283"),
+                (
+                    HashAlgorithm::Sha1,
+                    "f7c3bc1d808e04732adf679965ccc34ca7ae3441"
+                ),
+                (
+                    HashAlgorithm::Sha256,
+                    "15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn unselected_digests_are_absent() {
+        let mut hasher = ObjectHasher::new([HashAlgorithm::Sha1].into_iter().collect());
+        hasher.update(b"abc");
+        let object = hasher.finish(Url::parse("file:///out.bin").unwrap());
+
+        assert_eq!(object.bytes_written(), 3);
+        assert_eq!(object.digests().get(HashAlgorithm::Md5), None);
+        assert_eq!(
+            object.digests().get(HashAlgorithm::Sha1),
+            Some("a9993e364706816aba3e25717850c26c9cd0d89d")
+        );
+    }
+}

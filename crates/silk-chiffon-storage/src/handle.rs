@@ -11,7 +11,7 @@ use object_store::{
 };
 use url::Url;
 
-use crate::{StorageError, upload::ObjectUploadContext};
+use crate::{HashAlgorithms, StorageError, upload::ObjectUploadContext};
 
 /// Shared storage state before its access direction is exposed publicly.
 #[derive(Clone)]
@@ -193,13 +193,20 @@ impl fmt::Debug for OutputTarget {
 #[derive(Clone)]
 pub struct PreparedOutputTarget {
     handle: StorageHandle,
+    hashes: HashAlgorithms,
 }
 
 impl PreparedOutputTarget {
-    pub(crate) fn new(target: OutputTarget) -> Self {
+    pub(crate) fn new(target: OutputTarget, hashes: HashAlgorithms) -> Self {
         Self {
             handle: target.handle,
+            hashes,
         }
+    }
+
+    /// Returns the digests an upload to this target computes.
+    pub fn hashes(&self) -> HashAlgorithms {
+        self.hashes
     }
 
     /// Returns shared ownership of the writable object-store client.
@@ -225,6 +232,7 @@ impl fmt::Debug for PreparedOutputTarget {
                 "object_upload_settings",
                 &self.handle.object_upload_context.settings,
             )
+            .field("hashes", &self.hashes)
             .finish_non_exhaustive()
     }
 }

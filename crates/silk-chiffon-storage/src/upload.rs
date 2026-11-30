@@ -23,7 +23,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{PreparedOutputTarget, handle::StorageHandle};
+use crate::{
+    HashAlgorithms, PreparedOutputTarget, UploadedObject, handle::StorageHandle, hash::ObjectHasher,
+};
 
 const DEFAULT_PART_SIZE: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_IN_FLIGHT_PARTS: usize = 8;
@@ -133,11 +135,11 @@ enum TerminalAction {
 struct ActiveUpload {
     terminal: Option<oneshot::Sender<TerminalAction>>,
     cancellation: CancellationToken,
-    task: JoinHandle<Result<Option<Url>, ObjectUploadError>>,
+    task: JoinHandle<Result<Option<UploadedObject>, ObjectUploadError>>,
 }
 
 impl ActiveUpload {
-    async fn complete(mut self, target: &Url) -> Result<Url, ObjectUploadError> {
+    async fn complete(mut self, target: &Url) -> Result<UploadedObject, ObjectUploadError> {
         let terminal_sent = self
             .terminal
             .take()
@@ -182,7 +184,7 @@ impl ActiveUpload {
         }
     }
 
-    async fn join(self, target: &Url) -> Result<Option<Url>, ObjectUploadError> {
+    async fn join(self, target: &Url) -> Result<Option<UploadedObject>, ObjectUploadError> {
         self.task.await.map_err(|source| ObjectUploadError::Task {
             target: target.clone(),
             source,
@@ -212,13 +214,14 @@ impl fmt::Debug for ObjectUpload {
 impl ObjectUpload {
     /// Creates an upload for one prepared output target.
     pub fn new(target: PreparedOutputTarget) -> Self {
+        let hashes = target.hashes();
         let handle = target.into_handle();
         let target = handle.url().clone();
         let settings = handle.object_upload_context.settings;
         Self {
             target,
             settings,
-            worker: Some(UploadWorker::new(handle)),
+            worker: Some(UploadWorker::new(handle, hashes)),
             active: None,
             direct_writer: None,
         }
@@ -283,8 +286,8 @@ impl ObjectUpload {
         Ok(self.start_worker())
     }
 
-    /// Makes the object durable and returns its canonical target URL.
-    pub async fn complete(mut self) -> Result<Url, ObjectUploadError> {
+    /// Makes the object durable and returns its canonical URL with the size and digests of its bytes.
+    pub async fn complete(mut self) -> Result<UploadedObject, ObjectUploadError> {
         self.direct_writer.take();
         if let Some(worker) = self.worker.take() {
             return worker.complete().await;
@@ -377,7 +380,7 @@ async fn run_upload(
     mut bytes: mpsc::Receiver<Bytes>,
     mut terminal: oneshot::Receiver<TerminalAction>,
     cancellation: CancellationToken,
-) -> Result<Option<Url>, ObjectUploadError> {
+) -> Result<Option<UploadedObject>, ObjectUploadError> {
     loop {
         tokio::select! {
             biased;
@@ -419,6 +422,7 @@ struct UploadWorker {
     part_permits: Arc<Semaphore>,
     buffer: BytesMut,
     multipart: Option<MultipartState>,
+    hasher: ObjectHasher,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -434,7 +438,7 @@ impl WriteProgress {
 }
 
 impl UploadWorker {
-    fn new(handle: StorageHandle) -> Self {
+    fn new(handle: StorageHandle, hashes: HashAlgorithms) -> Self {
         let context = Arc::clone(&handle.object_upload_context);
         Self {
             target: handle.url().clone(),
@@ -443,6 +447,7 @@ impl UploadWorker {
             part_permits: Arc::clone(&context.part_permits),
             buffer: BytesMut::new(),
             multipart: None,
+            hasher: ObjectHasher::new(hashes),
         }
     }
 
@@ -454,6 +459,7 @@ impl UploadWorker {
         if cancellation.is_cancelled() {
             return Ok(WriteProgress::Cancelled);
         }
+        self.hasher.update(&bytes);
         if self.multipart.is_none()
             && self.buffer.len().saturating_add(bytes.len()) < self.settings.part_size.get()
         {
@@ -515,7 +521,7 @@ impl UploadWorker {
         }
     }
 
-    async fn complete(mut self) -> Result<Url, ObjectUploadError> {
+    async fn complete(mut self) -> Result<UploadedObject, ObjectUploadError> {
         if self.multipart.is_none() {
             self.handle
                 .object_store()
@@ -525,7 +531,7 @@ impl UploadWorker {
                     target: self.target.clone(),
                     source: source.into(),
                 })?;
-            return Ok(self.target);
+            return Ok(self.hasher.finish(self.target));
         }
 
         let result = self
@@ -541,7 +547,7 @@ impl UploadWorker {
                 source: primary_with_cleanup(primary, cleanup),
             });
         }
-        Ok(self.target)
+        Ok(self.hasher.finish(self.target))
     }
 
     async fn abort(&mut self) -> Result<(), ObjectUploadError> {

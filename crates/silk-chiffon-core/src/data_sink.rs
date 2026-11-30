@@ -4,7 +4,7 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
-use silk_chiffon_storage::PreparedOutputTarget;
+use silk_chiffon_storage::{PreparedOutputTarget, UploadedObject};
 use url::Url;
 
 /// Command-scoped format state that opens one or more output sinks.
@@ -50,35 +50,40 @@ pub trait DataSink: Send {
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
-/// Durable locations and row count produced by one completed sink.
+/// Durable objects and row count produced by one completed sink.
 ///
-/// Construction requires one location because a successful file sink must
-/// identify at least one durable output. Additional locations let a format
+/// Construction requires one object because a successful file sink must
+/// identify at least one durable output. Additional objects let a format
 /// report a multi-object completion without inventing per-object row counts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SinkCompletion {
-    durable_locations: Vec<Url>,
+    durable_objects: Vec<UploadedObject>,
     rows_written: u64,
 }
 
 impl SinkCompletion {
-    /// Creates a completion with its required first durable location.
+    /// Creates a completion with its required first durable object.
     pub fn new(
-        first_durable_location: Url,
-        additional_durable_locations: impl IntoIterator<Item = Url>,
+        first_durable_object: UploadedObject,
+        additional_durable_objects: impl IntoIterator<Item = UploadedObject>,
         rows_written: u64,
     ) -> Self {
-        let mut durable_locations = vec![first_durable_location];
-        durable_locations.extend(additional_durable_locations);
+        let mut durable_objects = vec![first_durable_object];
+        durable_objects.extend(additional_durable_objects);
         Self {
-            durable_locations,
+            durable_objects,
             rows_written,
         }
     }
 
-    /// Returns every durable location produced by this logical sink.
-    pub fn durable_locations(&self) -> &[Url] {
-        &self.durable_locations
+    /// Returns every durable object produced by this logical sink, with its size and digests.
+    pub fn durable_objects(&self) -> &[UploadedObject] {
+        &self.durable_objects
+    }
+
+    /// Returns the location of every durable object produced by this logical sink.
+    pub fn durable_locations(&self) -> impl Iterator<Item = &Url> {
+        self.durable_objects.iter().map(UploadedObject::url)
     }
 
     /// Returns the number of rows accepted by this logical sink.

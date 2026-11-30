@@ -3,7 +3,7 @@ mod report;
 mod target_template;
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     fmt,
     num::NonZeroUsize,
     sync::Arc,
@@ -18,7 +18,8 @@ use silk_chiffon_core::{
     DataSink, SinkBinding, SinkBindingConfig, SinkCompletion, TransformBinding, TransformBindings,
 };
 use silk_chiffon_storage::{
-    ExistingOutput, LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession,
+    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
+    StorageSession, UploadedObject,
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -48,6 +49,7 @@ pub(super) enum FileOutputRequest {
         exclude_columns: Vec<String>,
         create_dirs: bool,
         overwrite: bool,
+        hashes: HashAlgorithms,
     },
 }
 
@@ -113,6 +115,7 @@ impl<'a> FileOutputBinder<'a> {
                 exclude_columns,
                 create_dirs,
                 overwrite,
+                hashes,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 validate_partition_columns_primitive(output_schema, &partition_fields)?;
@@ -162,7 +165,7 @@ impl<'a> FileOutputBinder<'a> {
                         partition_fields,
                         template,
                         exclude_columns,
-                        preparation: output_preparation(overwrite, create_dirs),
+                        preparation: output_preparation(overwrite, create_dirs).with_hashes(hashes),
                     },
                     strategy,
                     max_open,
@@ -795,13 +798,24 @@ fn completed_output(
     completion: &SinkCompletion,
     partition_fields: Vec<report::PartitionFieldValue>,
 ) -> CompletedFileOutput {
+    let objects = completion.durable_objects();
+    // A digest describes one object, and every file format writes exactly one per output.
+    let hashes = match objects {
+        [object] => object
+            .digests()
+            .iter()
+            .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
+            .collect(),
+        _ => BTreeMap::new(),
+    };
     CompletedFileOutput {
         durable_locations: completion
             .durable_locations()
-            .iter()
             .map(ToString::to_string)
             .collect(),
         rows_written: completion.rows_written(),
+        bytes_written: objects.iter().map(UploadedObject::bytes_written).sum(),
+        hashes,
         partition_fields,
     }
 }
@@ -842,6 +856,7 @@ mod tests {
     use futures::stream;
 
     use super::*;
+    use silk_chiffon_storage::ObjectDigests;
     use silk_chiffon_test_support::prepared_local_output_target;
 
     struct FailingSinkBinding {
@@ -953,7 +968,11 @@ mod tests {
                 return Err(anyhow!("scripted finish failure for {}", self.target));
             }
             drop(state);
-            Ok(SinkCompletion::new(self.target_url, [], self.rows_written))
+            Ok(SinkCompletion::new(
+                UploadedObject::new(self.target_url, 0, ObjectDigests::default()),
+                [],
+                self.rows_written,
+            ))
         }
 
         async fn abort(self: Box<Self>) -> Result<()> {

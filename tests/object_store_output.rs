@@ -339,7 +339,10 @@ async fn assert_durable(
     target: &PreparedOutputTarget,
 ) {
     assert_eq!(completion.rows_written(), 3);
-    assert_eq!(completion.durable_locations(), [target.url().clone()]);
+    assert_eq!(
+        completion.durable_locations().collect::<Vec<_>>(),
+        [target.url()]
+    );
     assert!(
         target
             .object_store()

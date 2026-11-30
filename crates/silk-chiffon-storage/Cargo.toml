@@ -12,7 +12,7 @@ description = "Object storage integration for Silk Chiffon"
 
 [features]
 default = ["local-bare-paths"]
-gcs = ["object_store/gcp"]
+gcs = ["dep:base64", "dep:http", "dep:http-body-util", "object_store/gcp"]
 local = ["object_store/fs"]
 local-bare-paths = ["local"]
 s3 = ["object_store/aws"]
@@ -20,14 +20,21 @@ s3 = ["object_store/aws"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64 = { version = "^0.22.1", optional = true }
 bytes = "^1.12.2"
 bytesize = "^2.7.0"
 clap.workspace = true
+crc32c = "^0.6.9"
 futures.workspace = true
 glob.workspace = true
+http = { version = "^1.5.0", optional = true }
+http-body-util = { version = "^0.1.5", optional = true }
 humantime.workspace = true
+md-5 = "^0.11.0"
 object_store = { workspace = true, features = ["cloud-base"] }
 parking_lot.workspace = true
+sha1 = "^0.11.0"
+sha2 = "^0.11.2"
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["fs", "rt", "sync"] }
 tokio-util.workspace = true

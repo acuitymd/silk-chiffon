@@ -195,6 +195,20 @@ Examples:
     Structured JSON selected by the host CLI
 
 - `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout
+- `--output-hash <OUTPUT_HASH>` — Add these digests of each output file to the output listing (comma-separated).
+
+  Each digest is computed from the bytes as they are written, so nothing is read back.
+
+  Possible values:
+  - `md5`:
+    MD5, 16 bytes
+  - `crc32c`:
+    CRC-32C, 4 bytes. Google Cloud Storage keeps one for every object
+  - `sha1`:
+    SHA-1, 20 bytes
+  - `sha256`:
+    SHA-256, 32 bytes
+
 - `--create-dirs` — Create file-output directories as needed
 
   Default value: `true`

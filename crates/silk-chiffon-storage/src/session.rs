@@ -165,7 +165,7 @@ impl StorageSession {
                 target: target.url().clone(),
                 source,
             })?;
-        Ok(PreparedOutputTarget::new(target))
+        Ok(PreparedOutputTarget::new(target, preparation.hashes()))
     }
 
     /// Expands one exact location or object-path glob into zero or more input objects.

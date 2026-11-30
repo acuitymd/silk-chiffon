@@ -21,8 +21,8 @@ use object_store::{
     path::Path as ObjectPath,
 };
 use silk_chiffon_storage::{
-    ExistingOutput, LocationInput, ObjectUpload, ObjectUploadTask, OutputPreparation, OutputTarget,
-    StorageAccess, StorageBackend, StorageRegistry,
+    ExistingOutput, HashAlgorithm, LocationInput, ObjectUpload, ObjectUploadTask,
+    OutputPreparation, OutputTarget, StorageAccess, StorageBackend, StorageRegistry,
 };
 
 static MEMORY_STORE: OnceLock<Arc<InMemory>> = OnceLock::new();
@@ -720,8 +720,10 @@ async fn object_upload_completes_small_puts_and_aborts_unfinished_output() {
     let completed_url = completed_handle.url().clone();
     let mut upload = ObjectUpload::new(completed_handle);
     upload.write(Bytes::from_static(b"small")).await.unwrap();
-    let durable_url = upload.complete().await.unwrap();
-    assert_eq!(durable_url, completed_url);
+    let completed = upload.complete().await.unwrap();
+    assert_eq!(completed.url(), &completed_url);
+    assert_eq!(completed.bytes_written(), 5);
+    assert!(completed.digests().is_empty());
     assert_eq!(
         completed_store
             .get(&completed_path)
@@ -737,7 +739,15 @@ async fn object_upload_completes_small_puts_and_aborts_unfinished_output() {
     let multipart_handle = storage
         .prepare_output_target(
             &multipart_location,
-            &OutputPreparation::new(ExistingOutput::Allow, false),
+            &OutputPreparation::new(ExistingOutput::Allow, false).with_hashes(
+                [
+                    HashAlgorithm::Md5,
+                    HashAlgorithm::Crc32c,
+                    HashAlgorithm::Sha256,
+                ]
+                .into_iter()
+                .collect(),
+            ),
         )
         .await
         .unwrap();
@@ -745,10 +755,23 @@ async fn object_upload_completes_small_puts_and_aborts_unfinished_output() {
     let multipart_store = multipart_handle.object_store();
     let mut upload = ObjectUpload::new(multipart_handle);
     upload
-        .write(Bytes::from_static(b"multipart payload"))
+        .write(Bytes::from_static(b"multipart "))
         .await
         .unwrap();
-    upload.complete().await.unwrap();
+    upload.write(Bytes::from_static(b"payload")).await.unwrap();
+    let multipart = upload.complete().await.unwrap();
+    assert_eq!(multipart.bytes_written(), 17);
+    assert_eq!(
+        multipart.digests().iter().collect::<Vec<_>>(),
+        [
+            (HashAlgorithm::Md5, "778a53ec946b8be4056b63af2d6fe43a"),
+            (HashAlgorithm::Crc32c, "612d2fc3"),
+            (
+                HashAlgorithm::Sha256,
+                "c77ce97a99829a73d67d0615549632d828a34a2bd7eeadd5dbb62b40f7a37dd3"
+            ),
+        ]
+    );
     assert_eq!(
         multipart_store
             .get(&multipart_path)

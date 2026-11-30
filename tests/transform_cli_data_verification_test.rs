@@ -684,6 +684,7 @@ fn test_list_outputs_text() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("x.arrow"));
     assert!(stdout.contains("y.arrow"));
+    assert!(stdout.contains("Bytes Written"));
 
     let output_x = temp_dir.path().join("x.arrow");
     assert_eq!(count_rows(&TestFile::read_arrow(&output_x)), 2);
@@ -721,10 +722,12 @@ fn test_list_outputs_json() {
     // should have 2 output files (one for "a", one for "b")
     assert_eq!(files.len(), 2);
 
-    // Each completed output reports locations, rows, and partition fields.
+    // Each completed output reports locations, rows, bytes, and partition fields.
     for file in &files {
         assert!(file.get("durable_locations").is_some());
         assert!(file.get("rows_written").is_some());
+        assert!(file.get("bytes_written").is_some());
+        assert!(file.get("hashes").is_none());
         assert!(file.get("partition_fields").is_some());
         assert!(file.get("path").is_none());
         assert!(file.get("row_count").is_none());
@@ -733,6 +736,56 @@ fn test_list_outputs_json() {
         let partition_values = file.get("partition_fields").unwrap().as_array().unwrap();
         assert_eq!(partition_values.len(), 1);
         assert_eq!(partition_values[0].get("field").unwrap(), "name");
+    }
+}
+
+#[test]
+fn test_list_outputs_json_reports_each_files_size_and_digests() {
+    use md5::{Digest, Md5};
+
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_template = temp_dir.path().join("{{name}}.parquet");
+
+    let batch = TestBatch::simple_with(&[1, 2, 3], &["a", "b", "a"]);
+    TestFile::write_arrow_batch(&input, &batch);
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to-many",
+            output_template.to_str().unwrap(),
+            "--by",
+            "name",
+            "--list-outputs",
+            "json",
+            "--output-hash",
+            "md5,sha256",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let files: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        let url = url::Url::parse(file["durable_locations"][0].as_str().unwrap()).unwrap();
+        let bytes = std::fs::read(url.to_file_path().unwrap()).unwrap();
+        let md5: String = Md5::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        assert_eq!(file["bytes_written"], bytes.len());
+        assert_eq!(file["hashes"]["md5"], md5);
+        assert_eq!(file["hashes"]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(file["hashes"].as_object().unwrap().len(), 2);
     }
 }
 

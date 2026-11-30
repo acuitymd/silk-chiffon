@@ -629,9 +629,9 @@ impl DataSink for Sink {
             .task
             .take()
             .ok_or_else(|| anyhow!("sink already finished"))?;
-        let (rows_written, url) = task.finish().await?;
+        let (rows_written, object) = task.finish().await?;
 
-        Ok(SinkCompletion::new(url, [], rows_written))
+        Ok(SinkCompletion::new(object, [], rows_written))
     }
 
     async fn abort(mut self: Box<Self>) -> Result<()> {
@@ -990,10 +990,15 @@ mod tests {
             let result = Box::new(sink).finish().await.unwrap();
 
             assert_eq!(result.rows_written(), 3);
-            assert_eq!(result.durable_locations().len(), 1);
+            assert_eq!(result.durable_objects().len(), 1);
+            let object = &result.durable_objects()[0];
             assert_eq!(
-                result.durable_locations()[0],
-                url::Url::from_file_path(&output_path).unwrap()
+                object.url(),
+                &url::Url::from_file_path(&output_path).unwrap()
+            );
+            assert_eq!(
+                object.bytes_written(),
+                std::fs::metadata(&output_path).unwrap().len()
             );
 
             let batches = TestFile::read_parquet(&output_path);
