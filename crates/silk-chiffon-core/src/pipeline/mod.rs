@@ -4,6 +4,7 @@ mod config;
 mod error;
 mod input;
 mod memory_pool;
+mod sort;
 
 use std::{
     fmt,
@@ -20,18 +21,25 @@ use datafusion::{
     error::DataFusionError,
     execution::{
         TaskContext,
-        memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool},
+        memory_pool::{MemoryPool, TrackConsumersPool},
     },
-    physical_plan::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream, execute_stream},
-    prelude::{DataFrame, SessionConfig, SessionContext},
+    physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column},
+    physical_plan::{
+        ExecutionPlan, ExecutionPlanProperties, RecordBatchStream, SendableRecordBatchStream,
+        execute_stream, sorts::sort_preserving_merge::SortPreservingMergeExec,
+    },
+    prelude::{DataFrame, SessionConfig, SessionContext, ident},
 };
 use futures::Stream;
 use sysinfo::System;
 use tempfile::TempDir;
 
 use memory_pool::ReservedSpillPool;
+use sort::{ParallelSortExec, ParallelSortOptions};
 
-pub use config::{QueryDialect, SpillCompression};
+use crate::{NullPlacement, SortColumn, SortDirection};
+
+pub use config::{QueryDialect, SortEngine, SpillCompression};
 pub use error::{PipelineExecutionStartError, PipelinePreparationError};
 pub use input::union_input_providers_by_name;
 
@@ -42,9 +50,12 @@ struct PipelineConfig {
     spill_path: Option<Utf8PathBuf>,
     spill_compression: SpillCompression,
     max_spill_size: Option<usize>,
+    max_spill_merge_fan_in: Option<usize>,
     sort_spill_reservation_bytes: Option<usize>,
     non_spillable_reserve: Option<usize>,
     memory_pool_top_consumers: usize,
+    sort: Vec<SortColumn>,
+    sort_engine: SortEngine,
 }
 
 impl Default for PipelineConfig {
@@ -56,9 +67,12 @@ impl Default for PipelineConfig {
             spill_path: None,
             spill_compression: SpillCompression::default(),
             max_spill_size: None,
+            max_spill_merge_fan_in: None,
             sort_spill_reservation_bytes: None,
             non_spillable_reserve: None,
             memory_pool_top_consumers: 10,
+            sort: Vec::new(),
+            sort_engine: SortEngine::default(),
         }
     }
 }
@@ -86,7 +100,8 @@ impl Pipeline {
         self
     }
 
-    /// Sets the DataFusion memory-pool limit in bytes.
+    /// Sets the DataFusion memory-pool limit in bytes. The pool never grants
+    /// more than this. Without one, the limit is 80% of the machine's memory.
     pub fn with_memory_limit(mut self, memory_limit: Option<usize>) -> Self {
         self.config.memory_limit = memory_limit;
         self
@@ -117,6 +132,17 @@ impl Pipeline {
         self
     }
 
+    /// Caps how many spill files one sort or aggregation merge pass reads, replacing
+    /// DataFusion's unlimited default. Each file in a pass holds non-spillable memory, so
+    /// the cap bounds merge memory at the cost of extra passes through disk.
+    ///
+    /// It applies to DataFusion's sort and aggregations. The parallel sort sizes its
+    /// own merges from the memory pool and the open-file limit, and does not read it.
+    pub fn with_max_spill_merge_fan_in(mut self, fan_in: Option<usize>) -> Self {
+        self.config.max_spill_merge_fan_in = fan_in;
+        self
+    }
+
     /// Reserves bytes for the merge phase of each sort execution.
     pub fn with_sort_spill_reservation_bytes(
         mut self,
@@ -126,7 +152,11 @@ impl Pipeline {
         self
     }
 
-    /// Reserves pool capacity for operators that cannot spill.
+    /// Reserves pool capacity for operators that cannot spill. The pool keeps
+    /// it free beside what those operators already hold, so a reader or a
+    /// merge that cannot spill finds room. A spillable operator, such as a
+    /// sort, gets none of it through `try_grow` unless it holds nothing yet.
+    /// Without one, the reserve is a fifth of the pool.
     pub fn with_non_spillable_reserve(mut self, reserve: Option<usize>) -> Self {
         self.config.non_spillable_reserve = reserve;
         self
@@ -135,6 +165,18 @@ impl Pipeline {
     /// Sets how many memory consumers an allocation failure reports.
     pub fn with_memory_pool_top_consumers(mut self, count: usize) -> Self {
         self.config.memory_pool_top_consumers = count;
+        self
+    }
+
+    /// Sorts the final plan's output by these columns. Empty means unsorted.
+    pub fn with_sort(mut self, columns: Vec<SortColumn>) -> Self {
+        self.config.sort = columns;
+        self
+    }
+
+    /// Selects the operator that performs [`Self::with_sort`].
+    pub fn with_sort_engine(mut self, engine: SortEngine) -> Self {
+        self.config.sort_engine = engine;
         self
     }
 
@@ -158,10 +200,14 @@ impl Pipeline {
             config = config.with_target_partitions(target_partitions);
         }
 
+        // ReservedSpillPool panics on a pool of no bytes, so a zero limit
+        // becomes one byte, which refuses any request larger than a byte and
+        // leaves the caller an error to see
         let memory_limit = self
             .config
             .memory_limit
-            .unwrap_or_else(default_memory_limit);
+            .unwrap_or_else(default_memory_limit)
+            .max(1);
         let spill_path = if let Some(path) = &self.config.spill_path {
             path.clone()
         } else {
@@ -176,21 +222,22 @@ impl Pipeline {
             0 => NonZeroUsize::MAX,
             count => NonZeroUsize::new(count).expect("nonzero by match"),
         };
-        let pool: Arc<dyn MemoryPool> = match self.config.non_spillable_reserve {
-            Some(reserve) => Arc::new(TrackConsumersPool::new(
-                ReservedSpillPool::new(memory_limit, reserve),
-                top_n,
-            )),
-            None => Arc::new(TrackConsumersPool::new(
-                FairSpillPool::new(memory_limit),
-                top_n,
-            )),
-        };
+        let reserve = self
+            .config
+            .non_spillable_reserve
+            .unwrap_or_else(|| default_non_spillable_reserve(memory_limit));
+        let pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+            ReservedSpillPool::new(memory_limit, reserve),
+            top_n,
+        ));
         let mut runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::default()
             .with_temp_file_path(&spill_path)
             .with_memory_pool(pool);
         if let Some(max_spill_size) = self.config.max_spill_size {
             runtime = runtime.with_max_temp_directory_size(max_spill_size as u64);
+        }
+        if let Some(fan_in) = self.config.max_spill_merge_fan_in {
+            runtime = runtime.with_max_spill_merge_fan_in(fan_in);
         }
         let runtime = runtime.build()?;
         Ok(SessionContext::new_with_config_rt(
@@ -205,7 +252,7 @@ impl Pipeline {
         input: DataFrame,
         session: SessionContext,
     ) -> std::result::Result<PreparedPipeline, PipelinePreparationError> {
-        self.prepare_inner(input)
+        self.prepare_inner(input, &session)
             .await
             .map_err(PipelinePreparationError::new)
             .map(|plan| PreparedPipeline {
@@ -216,13 +263,101 @@ impl Pipeline {
             })
     }
 
-    async fn prepare_inner(&mut self, data_frame: DataFrame) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = data_frame.create_physical_plan().await?;
+    async fn prepare_inner(
+        &mut self,
+        data_frame: DataFrame,
+        session: &SessionContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan = self.plan_with_sort(data_frame, session).await?;
         if plan.properties().boundedness.is_unbounded() {
             anyhow::bail!("current outputs require a bounded final plan");
         }
         Ok(plan)
     }
+
+    async fn plan_with_sort(
+        &self,
+        data_frame: DataFrame,
+        session: &SessionContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let columns = &self.config.sort;
+        if columns.is_empty() {
+            return Ok(data_frame.create_physical_plan().await?);
+        }
+        // the names and key types are checked before planning, since planning
+        // twice can do remote work twice, such as opening a read session
+        let logical_schema = Arc::new(data_frame.schema().as_arrow().clone());
+        if self.config.sort_engine == SortEngine::Parallel
+            && physical_ordering(&logical_schema, columns)
+                .is_some_and(|ordering| ParallelSortExec::supports(&logical_schema, &ordering))
+        {
+            let unsorted = data_frame.clone().create_physical_plan().await?;
+            if let Some(ordering) = physical_ordering(&unsorted.schema(), columns) {
+                // an input that is already in order needs no sort. It is kept
+                // here, merged the way DataFusion would merge it, since falling
+                // through would plan the input a second time
+                if unsorted
+                    .equivalence_properties()
+                    .ordering_satisfy(ordering.clone())?
+                {
+                    if unsorted.output_partitioning().partition_count() == 1 {
+                        return Ok(unsorted);
+                    }
+                    return Ok(Arc::new(SortPreservingMergeExec::new(ordering, unsorted)));
+                }
+                if ParallelSortExec::supports(&unsorted.schema(), &ordering) {
+                    let parallelism = self
+                        .config
+                        .target_partitions
+                        .unwrap_or_else(|| session.state().config().target_partitions());
+                    return Ok(Arc::new(ParallelSortExec::try_new(
+                        unsorted,
+                        ordering,
+                        ParallelSortOptions::new(parallelism),
+                    )?));
+                }
+            }
+        }
+        Ok(sort_data_frame(data_frame, columns)?
+            .create_physical_plan()
+            .await?)
+    }
+}
+
+fn sort_data_frame(data_frame: DataFrame, columns: &[SortColumn]) -> Result<DataFrame> {
+    Ok(data_frame.sort(
+        columns
+            .iter()
+            .map(|column| {
+                // the name as it is: `col` would fold its case and split it at
+                // dots, where the parallel sort takes the name exactly
+                ident(column.name()).sort(
+                    column.direction() == SortDirection::Ascending,
+                    column.null_placement() == NullPlacement::First,
+                )
+            })
+            .collect(),
+    )?)
+}
+
+/// The sort as an ordering over the columns of `schema`. `None` when a column
+/// is not in it under that exact name, which leaves resolving the name to
+/// DataFusion's planner.
+fn physical_ordering(schema: &SchemaRef, columns: &[SortColumn]) -> Option<LexOrdering> {
+    let expressions = columns
+        .iter()
+        .map(|column| {
+            let expression = Column::new_with_schema(column.name(), schema).ok()?;
+            Some(PhysicalSortExpr::new(
+                Arc::new(expression),
+                arrow::compute::SortOptions {
+                    descending: column.direction() == SortDirection::Descending,
+                    nulls_first: column.null_placement() == NullPlacement::First,
+                },
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    LexOrdering::new(expressions)
 }
 
 /// A validated physical plan awaiting execution.
@@ -327,6 +462,18 @@ impl fmt::Debug for PipelineExecution {
     }
 }
 
+/// The pool's share kept for consumers that cannot spill when no reserve is
+/// given: a fifth. Input readers and merges that cannot spill then find room
+/// however full the sorts keep the rest.
+const DEFAULT_RESERVE_DIVISOR: usize = 5;
+
+/// The reserve a pool of `memory_limit` bytes keeps free for consumers that
+/// cannot spill when the caller sets none.
+pub fn default_non_spillable_reserve(memory_limit: usize) -> usize {
+    memory_limit / DEFAULT_RESERVE_DIVISOR
+}
+
+/// 80% of the machine's memory.
 fn default_memory_limit() -> usize {
     total_memory() * 4 / 5
 }
@@ -373,10 +520,220 @@ fn parse_cgroup_v1_limit(content: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::Schema;
+    use arrow::{
+        array::Int32Array,
+        datatypes::{DataType, Field, Schema},
+    };
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::TryStreamExt;
 
     use super::*;
+
+    /// Sorts one nullable column through a whole pipeline and returns the plan's
+    /// top operator with the sorted values.
+    async fn sorted_ids(engine: SortEngine, column: SortColumn) -> (String, Vec<Option<i32>>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![
+                Some(3),
+                None,
+                Some(1),
+                None,
+                Some(2),
+            ]))],
+        )
+        .unwrap();
+        let mut pipeline = Pipeline::new()
+            .with_sort(vec![column])
+            .with_sort_engine(engine);
+        let session = pipeline.create_session_context().unwrap();
+        let input = session.read_batch(batch).unwrap();
+        let prepared = pipeline.prepare(input, session).await.unwrap();
+        let operator = prepared.execution_plan().name().to_owned();
+        let batches: Vec<RecordBatch> = prepared
+            .begin_execution()
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (operator, ids)
+    }
+
+    /// A column whose name has capitals is sorted by both engines, where
+    /// DataFusion's would fold the name to lower case.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_sort_engine_takes_a_column_name_as_it_is() {
+        for engine in [SortEngine::Parallel, SortEngine::DataFusion] {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "UserId",
+                DataType::Int32,
+                true,
+            )]));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int32Array::from(vec![Some(2), None, Some(1)]))],
+            )
+            .unwrap();
+            let mut pipeline = Pipeline::new()
+                .with_sort(vec![SortColumn::new(
+                    "UserId",
+                    SortDirection::Ascending,
+                    NullPlacement::Last,
+                )])
+                .with_sort_engine(engine);
+            let session = pipeline.create_session_context().unwrap();
+            let input = session.read_batch(batch).unwrap();
+            let prepared = pipeline.prepare(input, session).await.unwrap();
+            let batches: Vec<RecordBatch> = prepared
+                .begin_execution()
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<Option<i32>> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .iter()
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(ids, vec![Some(1), Some(2), None], "{engine}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_sort_engine_honors_direction_and_null_placement() {
+        for (engine, operator) in [
+            (SortEngine::Parallel, "ParallelSortExec"),
+            (SortEngine::DataFusion, "SortExec"),
+        ] {
+            let (planned, ascending) = sorted_ids(
+                engine,
+                SortColumn::new("id", SortDirection::Ascending, NullPlacement::First),
+            )
+            .await;
+            assert_eq!(planned, operator);
+            assert_eq!(ascending, vec![None, None, Some(1), Some(2), Some(3)]);
+
+            let (_, descending) = sorted_ids(
+                engine,
+                SortColumn::new("id", SortDirection::Descending, NullPlacement::Last),
+            )
+            .await;
+            assert_eq!(descending, vec![Some(3), Some(2), Some(1), None, None]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_input_already_in_order_is_planned_once_and_not_sorted_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use datafusion::{
+            catalog::{Session, TableProvider},
+            datasource::MemTable,
+            logical_expr::{Expr, TableType},
+        };
+
+        /// A table that counts how often it is planned. A BigQuery table
+        /// opens a read session each time.
+        #[derive(Debug)]
+        struct Counted {
+            table: MemTable,
+            scans: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl TableProvider for Counted {
+            fn schema(&self) -> SchemaRef {
+                self.table.schema()
+            }
+
+            fn table_type(&self) -> TableType {
+                TableType::Base
+            }
+
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[Expr],
+                limit: Option<usize>,
+            ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+                self.scans.fetch_add(1, Ordering::Relaxed);
+                self.table.scan(state, projection, filters, limit).await
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        // two partitions, each in order, which a merge puts together
+        let partitions = [[1, 3, 5], [2, 4, 6]].map(|ids| {
+            vec![
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int32Array::from(ids.to_vec()))],
+                )
+                .unwrap(),
+            ]
+        });
+        let table = Arc::new(Counted {
+            table: MemTable::try_new(Arc::clone(&schema), partitions.to_vec())
+                .unwrap()
+                .with_sort_order(vec![vec![ident("id").sort(true, false)]]),
+            scans: AtomicUsize::new(0),
+        });
+        let mut pipeline = Pipeline::new()
+            .with_sort(vec![SortColumn::new(
+                "id",
+                SortDirection::Ascending,
+                NullPlacement::Last,
+            )])
+            .with_sort_engine(SortEngine::Parallel);
+        let session = pipeline.create_session_context().unwrap();
+        let input = session
+            .read_table(Arc::clone(&table) as Arc<dyn TableProvider>)
+            .unwrap();
+        let prepared = pipeline.prepare(input, session).await.unwrap();
+        assert_eq!(table.scans.load(Ordering::Relaxed), 1);
+        assert_ne!(prepared.execution_plan().name(), "ParallelSortExec");
+        let batches: Vec<RecordBatch> = prepared
+            .begin_execution()
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<Option<i32>> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids, (1..=6).map(Some).collect::<Vec<_>>());
+    }
 
     #[test]
     fn new_and_default_sessions_use_the_same_memory_diagnostics() {
@@ -390,6 +747,30 @@ mod tests {
 
         assert_eq!(from_new, from_default);
         assert!(from_default.contains("num_of_top_consumers: 10"));
+    }
+
+    #[test]
+    fn a_pool_of_no_bytes_refuses_memory_instead_of_panicking() {
+        let session = Pipeline::new()
+            .with_memory_limit(Some(0))
+            .create_session_context()
+            .unwrap();
+        let pool = &session.runtime_env().memory_pool;
+        let reader =
+            datafusion::execution::memory_pool::MemoryConsumer::new("reader").register(pool);
+        assert!(reader.try_grow(1024).is_err());
+    }
+
+    #[test]
+    fn spill_settings_reach_the_disk_manager_together() {
+        let mut pipeline = Pipeline::new()
+            .with_max_spill_size(Some(1 << 30))
+            .with_max_spill_merge_fan_in(Some(2));
+        let session = pipeline.create_session_context().unwrap();
+        let disk_manager = &session.runtime_env().disk_manager;
+
+        assert_eq!(disk_manager.max_spill_merge_fan_in(), 2);
+        assert_eq!(disk_manager.max_temp_directory_size(), 1 << 30);
     }
 
     #[test]
