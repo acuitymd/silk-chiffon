@@ -12,7 +12,9 @@ use runtime::OutputRuntimes;
 
 /// Default bytes buffered between encoding and the object upload.
 const DEFAULT_BUFFER_SIZE: usize = 32 * 1024 * 1024;
-const DEFAULT_MAX_ROW_GROUP_SIZE: usize = 1_048_576;
+/// DuckDB's row group size. Smaller groups let a reader skip more of a file by
+/// their statistics; 1,048,576 suits only large scans that skip little.
+const DEFAULT_MAX_ROW_GROUP_SIZE: usize = 122_880;
 const DEFAULT_WRITE_BATCH_SIZE: usize = 8192;
 /// DuckDB's maximum uncompressed page size.
 const DEFAULT_DATA_PAGE_SIZE_LIMIT: usize = 100 * 1024 * 1024;

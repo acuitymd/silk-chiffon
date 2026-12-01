@@ -689,9 +689,11 @@ impl FinishingSinks {
     /// A completing sink still holds its last rows, up to a Parquet row group,
     /// outside the memory pool, and the formats size its buffers as if it were
     /// the only sink open. A sorting transform's pool takes three quarters of
-    /// the budget, so the sinks share the last quarter. A default row group of
+    /// the budget, so the sinks share the last quarter. A row group of
     /// 1,048,576 rows of 200 bytes is 200 MiB, so each 256 MiB of that quarter
-    /// allows one: 1 at 1 GiB, 4 at 4 GiB, and 16 from 16 GiB up.
+    /// allows one: 1 at 1 GiB, 4 at 4 GiB, and 16 from 16 GiB up. That leaves
+    /// room for `--parquet-row-group-size 1048576`; the default of 122,880 rows
+    /// needs about an eighth of it.
     fn limit_for(memory_budget: usize) -> usize {
         (memory_budget / 4 / (256 * 1024 * 1024)).clamp(1, 16)
     }

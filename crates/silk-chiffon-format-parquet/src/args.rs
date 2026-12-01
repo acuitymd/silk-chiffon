@@ -976,6 +976,8 @@ pub(crate) struct TransformArgs {
     pub(crate) parquet_row_group_concurrency: Option<usize>,
 
     /// Maximum number of rows per Parquet row group.
+    ///
+    /// Default: 122880, DuckDB's row group size.
     #[arg(long, help_heading = "Parquet Options", value_parser = parse_positive)]
     pub(crate) parquet_row_group_size: Option<usize>,
 
