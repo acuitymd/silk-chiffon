@@ -4,7 +4,7 @@
 //! common terminal styling, schema presentation, and input-location display
 //! consistent without imposing a universal inspector abstraction.
 
-use std::{collections::HashMap, fmt::Display, io::Write};
+use std::{collections::BTreeMap, fmt::Display, io::Write};
 
 use anyhow::Result;
 use arrow::datatypes::SchemaRef;
@@ -283,8 +283,8 @@ pub struct SchemaField {
     name: String,
     data_type: String,
     nullable: bool,
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
-    metadata: HashMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMap<String, String>,
 }
 
 /// Converts an Arrow schema into the shared JSON representation.
@@ -296,7 +296,7 @@ pub fn schema_json(schema: &SchemaRef) -> Vec<SchemaField> {
             name: field.name().clone(),
             data_type: field.data_type().to_string(),
             nullable: field.is_nullable(),
-            metadata: field.metadata().clone(),
+            metadata: field.metadata().clone().into(),
         })
         .collect()
 }

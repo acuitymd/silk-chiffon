@@ -93,7 +93,7 @@ impl BigQueryTableProvider {
     async fn plan_scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> datafusion::common::Result<BigQueryReadExec> {
         let projection = projection_request(&self.schema, projection)?;
@@ -150,7 +150,7 @@ impl TableProvider for BigQueryTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -189,7 +189,7 @@ struct ProjectionRequest {
 
 fn projection_request(
     schema: &SchemaRef,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::common::Result<ProjectionRequest> {
     match projection {
         None => Ok(ProjectionRequest {
@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn projection_pushdown_preserves_requested_output_order() {
         let full = schema(&["first", "second", "third"]);
-        let request = projection_request(&full, Some(&vec![2, 0])).unwrap();
+        let request = projection_request(&full, Some(&[2, 0])).unwrap();
         let returned = schema(&["first", "third"]);
 
         assert_eq!(request.selected_fields, ["third", "first"]);
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn repeated_projected_columns_are_read_once_and_repeated_locally() {
         let full = schema(&["first", "second"]);
-        let request = projection_request(&full, Some(&vec![1, 1, 0])).unwrap();
+        let request = projection_request(&full, Some(&[1, 1, 0])).unwrap();
         let returned = schema(&["first", "second"]);
 
         assert_eq!(request.selected_fields, ["second", "first"]);

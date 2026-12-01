@@ -32,14 +32,14 @@ tempfile = "^3.27.0"
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["rt", "sync"] }
 url.workspace = true
-zstd = "^0.13.5"
+zstd = "^0.14.5"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "^1.1.6", features = ["process"] }
 
 [dev-dependencies]
 chrono = "^0.4.45"
-datafusion-datasource = "=55.3.0"
+datafusion-datasource = "=56.0.0"
 silk-chiffon-storage = { path = "../silk-chiffon-storage", features = ["local"] }
 silk-chiffon-test-support = { path = "../silk-chiffon-test-support" }
 tokio = { version = "^1.54.1", features = ["macros", "rt-multi-thread", "time"] }

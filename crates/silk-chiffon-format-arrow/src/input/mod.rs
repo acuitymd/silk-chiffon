@@ -11,7 +11,7 @@ use arrow::{
     datatypes::SchemaRef,
     ipc::{
         Block, MetadataVersion,
-        convert::fb_to_schema,
+        convert::try_fb_to_schema,
         reader::{FileDecoder, StreamDecoder},
     },
     record_batch::RecordBatch,
@@ -648,9 +648,9 @@ pub(crate) async fn read_file_layout(
     let footer = arrow::ipc::root_as_footer(&footer_bytes)
         .map_err(|error| datafusion::common::DataFusionError::Execution(error.to_string()))?;
     let schema =
-        Arc::new(fb_to_schema(footer.schema().ok_or_else(|| {
+        Arc::new(try_fb_to_schema(footer.schema().ok_or_else(|| {
             internal_datafusion_err!("Arrow IPC footer has no schema")
-        })?));
+        })?)?);
     let version = footer.version();
     let dictionary_blocks = footer
         .dictionaries()
@@ -1128,9 +1128,9 @@ mod tests {
     };
     use futures::{StreamExt, stream, stream::BoxStream};
     use object_store::{
-        Attributes, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult,
-        MultipartUpload, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as StoreResult, memory::InMemory, path::Path as ObjectPath,
+        Attributes, CopyOptions, Extensions, GetOptions, GetRange, GetResult, GetResultPayload,
+        ListResult, MultipartUpload, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
+        PutResult, Result as StoreResult, memory::InMemory, path::Path as ObjectPath,
     };
     use silk_chiffon_core::FormatInputVariant;
     use tokio::sync::Notify;
@@ -1198,6 +1198,7 @@ mod tests {
                 meta: self.object.clone(),
                 range,
                 attributes: Attributes::new(),
+                extensions: Extensions::new(),
             })
         }
 

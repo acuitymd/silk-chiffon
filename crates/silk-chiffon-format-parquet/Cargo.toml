@@ -22,7 +22,7 @@ datafusion = { workspace = true, features = ["array_expressions", "default"] }
 futures.workspace = true
 num-format = "^0.4.4"
 object_store.workspace = true
-parquet = { version = "^59.3.3", features = ["default", "async", "json", "arrow_canonical_extension_types"] }
+parquet = { version = "^60.2.0", features = ["default", "async", "json", "arrow_canonical_extension_types"] }
 serde = { version = "^1.0.229", features = ["derive"] }
 serde_json.workspace = true
 silk-chiffon-core = { path = "../silk-chiffon-core" }

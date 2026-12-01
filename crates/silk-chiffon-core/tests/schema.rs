@@ -77,7 +77,7 @@ fn schema_comparison_ignores_metadata_inside_dictionaries() {
                 metadata
                     .iter()
                     .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                    .collect(),
+                    .collect::<HashMap<_, _>>(),
             ),
         ));
         Schema::new(vec![Field::new(

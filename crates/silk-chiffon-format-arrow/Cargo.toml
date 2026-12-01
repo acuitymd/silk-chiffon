@@ -18,7 +18,7 @@ async-trait.workspace = true
 bytes = "^1.12.2"
 clap.workspace = true
 datafusion = { workspace = true, features = ["array_expressions", "default"] }
-datafusion-datasource = "=55.3.0"
+datafusion-datasource = "=56.0.0"
 futures.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true

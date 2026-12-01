@@ -189,6 +189,7 @@ impl ObjectStore for InputStoreView {
             .map_err(|error| canonical_error(&decoded.canonical_url, &error))?;
         let range = result.range.clone();
         let attributes = result.attributes.clone();
+        let extensions = result.extensions.clone();
         let mut meta = result.meta.clone();
         let canonical_url = decoded.canonical_url.clone();
         let payload = GetResultPayload::Stream(
@@ -203,6 +204,7 @@ impl ObjectStore for InputStoreView {
             meta,
             range,
             attributes,
+            extensions,
         })
     }
 
