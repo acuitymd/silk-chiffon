@@ -901,6 +901,18 @@ struct TransformArgs {
     #[arg(long, requires = "list_outputs", help_heading = "Partitioning")]
     pub list_outputs_file: Option<Utf8PathBuf>,
 
+    /// Add these digests of each output file to the output listing (comma-separated).
+    ///
+    /// Each digest is computed from the bytes as they are written, so nothing is read back.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        requires = "list_outputs",
+        help_heading = "Partitioning"
+    )]
+    pub output_hash: Vec<silk_chiffon_storage::HashAlgorithm>,
+
     /// Create file-output directories as needed.
     #[arg(long, default_value_t = true, help_heading = "Output Behavior")]
     pub create_dirs: bool,
@@ -939,6 +951,7 @@ pub struct TransformCommand {
     max_open_partitions: Option<usize>,
     list_outputs: Option<PresentationMode>,
     list_outputs_file: Option<Utf8PathBuf>,
+    output_hash: silk_chiffon_storage::HashAlgorithms,
     create_dirs: bool,
     overwrite: bool,
     formats: silk_chiffon_core::TransformBindings,
@@ -993,6 +1006,7 @@ impl TransformCommand {
             max_open_partitions,
             list_outputs,
             list_outputs_file,
+            output_hash,
             create_dirs,
             overwrite,
         } = args;
@@ -1030,6 +1044,7 @@ impl TransformCommand {
             max_open_partitions,
             list_outputs,
             list_outputs_file,
+            output_hash: output_hash.into_iter().collect(),
             create_dirs,
             overwrite,
             formats,

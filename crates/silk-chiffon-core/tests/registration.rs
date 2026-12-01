@@ -20,7 +20,9 @@ use silk_chiffon_core::{
     InspectionDefinition, InspectionOutput, NullPlacement, OpenSinkMode, PresentationMode,
     SinkBinding, SinkBindingConfig, SinkCompletion, SortColumn, SortDirection, TransformDefinition,
 };
-use silk_chiffon_storage::{InputObject, LocationInput, PreparedOutputTarget};
+use silk_chiffon_storage::{
+    InputObject, LocationInput, ObjectDigests, PreparedOutputTarget, UploadedObject,
+};
 use silk_chiffon_test_support::prepared_local_output_target;
 
 #[derive(Args)]
@@ -97,7 +99,7 @@ impl DataSink for TestSink {
             })
             .sum::<usize>();
         Ok(SinkCompletion::new(
-            self.output.clone(),
+            UploadedObject::new(self.output.clone(), 0, ObjectDigests::default()),
             [],
             (self.workers
                 + self.thread_budget.get()
@@ -546,12 +548,12 @@ fn one_sink_binding_shares_state_across_opened_sinks() {
     let first_result = futures::executor::block_on(first.finish()).unwrap();
     let second_result = futures::executor::block_on(second.finish()).unwrap();
     assert_eq!(
-        first_result.durable_locations(),
-        [first_handle.url().clone()]
+        first_result.durable_locations().collect::<Vec<_>>(),
+        [first_handle.url()]
     );
     assert_eq!(
-        second_result.durable_locations(),
-        [second_handle.url().clone()]
+        second_result.durable_locations().collect::<Vec<_>>(),
+        [second_handle.url()]
     );
     let expected_rows = 6 + 3 + 2 + "event_time".len() + 2;
     assert_eq!(first_result.rows_written(), expected_rows as u64);

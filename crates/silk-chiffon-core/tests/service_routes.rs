@@ -15,6 +15,7 @@ use datafusion::{
 };
 use futures::{TryStreamExt, future::BoxFuture};
 use silk_chiffon_core::{ServiceInputDefinition, ServiceOutputDefinition, SinkCompletion};
+use silk_chiffon_storage::{ObjectDigests, UploadedObject};
 use url::Url;
 
 #[derive(Args)]
@@ -129,8 +130,19 @@ fn service_output_keeps_typed_state_with_its_consumer() {
 fn sink_completion_always_has_a_durable_location() {
     let first = Url::parse("file:///tmp/one.arrow").unwrap();
     let second = Url::parse("file:///tmp/two.arrow").unwrap();
-    let completion = SinkCompletion::new(first.clone(), [second.clone()], 9);
+    let completion = SinkCompletion::new(
+        UploadedObject::new(first.clone(), 4, ObjectDigests::default()),
+        [UploadedObject::new(
+            second.clone(),
+            5,
+            ObjectDigests::default(),
+        )],
+        9,
+    );
 
-    assert_eq!(completion.durable_locations(), [first, second]);
+    assert_eq!(
+        completion.durable_locations().collect::<Vec<_>>(),
+        [&first, &second]
+    );
     assert_eq!(completion.rows_written(), 9);
 }

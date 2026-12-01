@@ -53,6 +53,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         exclude_columns,
         list_outputs,
         list_outputs_file,
+        output_hash,
         create_dirs,
         overwrite,
         query,
@@ -362,6 +363,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
             exclude_columns,
             create_dirs,
             overwrite,
+            hashes: output_hash,
         },
         _ => unreachable!("Clap requires exactly one output mode"),
     };
@@ -509,6 +511,13 @@ fn print_output_files(
                 .unwrap_or_default();
             header.push("Durable Locations".to_string());
             header.push("Rows Written".to_string());
+            header.push("Bytes Written".to_string());
+            let hash_names: Vec<&str> = report
+                .outputs()
+                .first()
+                .map(|output| output.hashes.keys().copied().collect())
+                .unwrap_or_default();
+            header.extend(hash_names.iter().map(|name| name.to_uppercase()));
 
             if output_path.is_none() {
                 let colored_header: Vec<String> =
@@ -532,12 +541,19 @@ fn print_output_files(
                     })
                     .collect();
                 row.push(completed.durable_locations.join(", "));
-                let rows_written = completed.rows_written.to_string();
-                if output_path.is_none() {
-                    row.push(rows_written.cyan().to_string());
-                } else {
-                    row.push(rows_written);
+                for count in [completed.rows_written, completed.bytes_written] {
+                    let count = count.to_string();
+                    if output_path.is_none() {
+                        row.push(count.cyan().to_string());
+                    } else {
+                        row.push(count);
+                    }
                 }
+                row.extend(
+                    hash_names
+                        .iter()
+                        .map(|name| completed.hashes.get(name).cloned().unwrap_or_default()),
+                );
                 builder.push_record(row);
             }
 

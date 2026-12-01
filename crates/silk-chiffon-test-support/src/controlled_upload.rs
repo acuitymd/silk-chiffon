@@ -409,7 +409,7 @@ mod tests {
         let mut upload = upload(&storage, "reset-controls").await;
         upload.write(Bytes::from_static(b"ok")).await.unwrap();
         let target = upload.complete().await.unwrap();
-        let path = Path::from_url_path(target.path()).unwrap();
+        let path = Path::from_url_path(target.url().path()).unwrap();
 
         assert_eq!(
             controlled_upload_store()

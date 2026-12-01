@@ -1272,6 +1272,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5025,6 +5034,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5243,9 +5263,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "bytesize",
  "clap",
+ "crc32c",
  "futures",
  "glob",
  "http",
@@ -5253,8 +5275,11 @@ dependencies = [
  "humantime",
  "hyper",
  "hyper-util",
+ "md-5",
  "object_store",
  "parking_lot 0.13.0",
+ "sha1",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -5306,6 +5331,7 @@ dependencies = [
  "http",
  "humantime",
  "lru",
+ "md-5",
  "mimalloc",
  "object_store",
  "owo-colors",

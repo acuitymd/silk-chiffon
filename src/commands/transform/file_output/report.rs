@@ -1,5 +1,7 @@
 //! Storage-neutral reporting for completed file outputs.
 
+use std::collections::BTreeMap;
+
 use arrow::array::ArrayRef;
 use arrow::util::display::ArrayFormatter;
 use serde::Serialize;
@@ -12,6 +14,10 @@ use super::partition_runs::PartitionValues;
 pub(in crate::commands::transform) struct CompletedFileOutput {
     pub(in crate::commands::transform) durable_locations: Vec<String>,
     pub(in crate::commands::transform) rows_written: u64,
+    pub(in crate::commands::transform) bytes_written: u64,
+    /// Lowercase hexadecimal digests selected with `--output-hash`, keyed by algorithm name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::commands::transform) hashes: BTreeMap<&'static str, String>,
     pub(in crate::commands::transform) partition_fields: Vec<PartitionFieldValue>,
 }
 

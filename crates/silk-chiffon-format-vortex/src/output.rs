@@ -267,13 +267,13 @@ impl DataSink for Sink {
             }
         };
 
-        let (_, url) = self
+        let (_, object) = self
             .task
             .take()
             .ok_or_else(|| anyhow!("Vortex writer task is finished"))?
             .finish()
             .await?;
-        Ok(SinkCompletion::new(url, [], rows_written))
+        Ok(SinkCompletion::new(object, [], rows_written))
     }
 
     async fn abort(mut self: Box<Self>) -> Result<()> {
@@ -386,7 +386,7 @@ mod tests {
         let completion = sink.finish().await.unwrap();
 
         assert_eq!(completion.rows_written(), 5);
-        assert_eq!(completion.durable_locations().len(), 1);
+        assert_eq!(completion.durable_objects().len(), 1);
         let file = state
             .session()
             .open_options()

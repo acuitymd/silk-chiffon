@@ -3,7 +3,7 @@ mod report;
 mod target_template;
 
 use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fmt,
     num::NonZeroUsize,
     sync::Arc,
@@ -18,9 +18,10 @@ use silk_chiffon_core::{
     DataSink, SinkBinding, SinkBindingConfig, SinkCompletion, TransformBinding, TransformBindings,
 };
 use silk_chiffon_storage::{
-    ExistingOutput, LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession,
+    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
+    StorageSession, UploadedObject,
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio::task::JoinSet;
 
 use crate::{PartitionStrategy, commands::transform::projection::project_stream};
 
@@ -48,6 +49,7 @@ pub(super) enum FileOutputRequest {
         exclude_columns: Vec<String>,
         create_dirs: bool,
         overwrite: bool,
+        hashes: HashAlgorithms,
     },
 }
 
@@ -113,6 +115,7 @@ impl<'a> FileOutputBinder<'a> {
                 exclude_columns,
                 create_dirs,
                 overwrite,
+                hashes,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 validate_partition_columns_primitive(output_schema, &partition_fields)?;
@@ -162,7 +165,7 @@ impl<'a> FileOutputBinder<'a> {
                         partition_fields,
                         template,
                         exclude_columns,
-                        preparation: output_preparation(overwrite, create_dirs),
+                        preparation: output_preparation(overwrite, create_dirs).with_hashes(hashes),
                     },
                     strategy,
                     max_open,
@@ -665,15 +668,18 @@ async fn finish_sink(
 /// Completing a file means encoding what it still buffers, writing its footer,
 /// and closing it. With hundreds of small files that wait is most of the work,
 /// so the sorted writer hands each finished sink here and goes on to the next
-/// partition. Outputs are reported in the order they were handed over.
+/// partition. The report sorts outputs by location, so the order they finish
+/// in doesn't reach it.
 ///
 /// Each sink completing keeps its own buffers until it is done, as an open sink
 /// does, so as many of them as [`Self::limit_for`] allows are in memory at once
-/// beside the one being written.
+/// beside the one being written. With that many completing, the writer waits for
+/// whichever finishes first, so a large file still completing does not hold up
+/// the small files written after it.
 struct FinishingSinks {
     partition_fields: Arc<[String]>,
     limit: usize,
-    tasks: VecDeque<AbortOnDropHandle<Result<CompletedFileOutput>>>,
+    tasks: JoinSet<Result<CompletedFileOutput>>,
     completed: Vec<CompletedFileOutput>,
 }
 
@@ -694,32 +700,30 @@ impl FinishingSinks {
         Self {
             partition_fields,
             limit,
-            tasks: VecDeque::new(),
+            tasks: JoinSet::new(),
             completed: Vec::new(),
         }
     }
 
-    /// Starts completing a sink, waiting first for the oldest one if the limit
-    /// is reached. Returns that older sink's error.
+    /// Starts completing a sink, waiting first for any one of them to finish if
+    /// the limit is reached. Returns that sink's error.
     async fn start(&mut self, open: OpenFileSink) -> Result<()> {
         let room = if self.tasks.len() >= self.limit {
-            self.join_oldest().await
+            self.join_next().await
         } else {
             Ok(())
         };
         let partition_fields = Arc::clone(&self.partition_fields);
         self.tasks
-            .push_back(AbortOnDropHandle::new(tokio::spawn(async move {
-                finish_sink(open, &partition_fields).await
-            })));
+            .spawn(async move { finish_sink(open, &partition_fields).await });
         room
     }
 
-    async fn join_oldest(&mut self) -> Result<()> {
-        let Some(task) = self.tasks.pop_front() else {
+    async fn join_next(&mut self) -> Result<()> {
+        let Some(joined) = self.tasks.join_next().await else {
             return Ok(());
         };
-        let output = task.await.context("a file output task stopped early")??;
+        let output = joined.context("a file output task stopped early")??;
         self.completed.push(output);
         Ok(())
     }
@@ -727,7 +731,7 @@ impl FinishingSinks {
     /// Waits for every sink and reports the outputs.
     async fn finish(mut self) -> std::result::Result<FileOutputReport, FileOutputFailure> {
         while !self.tasks.is_empty() {
-            if let Err(primary) = self.join_oldest().await {
+            if let Err(primary) = self.join_next().await {
                 return Err(self.fail(primary, Vec::new()).await);
             }
         }
@@ -742,7 +746,7 @@ impl FinishingSinks {
         mut cleanup: Vec<anyhow::Error>,
     ) -> FileOutputFailure {
         while !self.tasks.is_empty() {
-            if let Err(error) = self.join_oldest().await {
+            if let Err(error) = self.join_next().await {
                 cleanup.push(error);
             }
         }
@@ -795,13 +799,24 @@ fn completed_output(
     completion: &SinkCompletion,
     partition_fields: Vec<report::PartitionFieldValue>,
 ) -> CompletedFileOutput {
+    let objects = completion.durable_objects();
+    // A digest describes one object, and every file format writes exactly one per output.
+    let hashes = match objects {
+        [object] => object
+            .digests()
+            .iter()
+            .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
+            .collect(),
+        _ => BTreeMap::new(),
+    };
     CompletedFileOutput {
         durable_locations: completion
             .durable_locations()
-            .iter()
             .map(ToString::to_string)
             .collect(),
         rows_written: completion.rows_written(),
+        bytes_written: objects.iter().map(UploadedObject::bytes_written).sum(),
+        hashes,
         partition_fields,
     }
 }
@@ -842,6 +857,7 @@ mod tests {
     use futures::stream;
 
     use super::*;
+    use silk_chiffon_storage::ObjectDigests;
     use silk_chiffon_test_support::prepared_local_output_target;
 
     struct FailingSinkBinding {
@@ -860,6 +876,7 @@ mod tests {
         fail_open: Option<String>,
         fail_finish: Option<String>,
         fail_abort: Option<String>,
+        hold_finish: Option<(String, Arc<tokio::sync::Notify>)>,
     }
 
     struct ScriptedSinkBinding {
@@ -946,6 +963,12 @@ mod tests {
         }
 
         async fn finish(self: Box<Self>) -> Result<SinkCompletion> {
+            let held = self.state.lock().unwrap().hold_finish.clone();
+            if let Some((target, release)) = held
+                && target == self.target
+            {
+                release.notified().await;
+            }
             let mut state = self.state.lock().unwrap();
             state.events.push(format!("finish:{}", self.target));
             state.active -= 1;
@@ -953,7 +976,11 @@ mod tests {
                 return Err(anyhow!("scripted finish failure for {}", self.target));
             }
             drop(state);
-            Ok(SinkCompletion::new(self.target_url, [], self.rows_written))
+            Ok(SinkCompletion::new(
+                UploadedObject::new(self.target_url, 0, ObjectDigests::default()),
+                [],
+                self.rows_written,
+            ))
         }
 
         async fn abort(self: Box<Self>) -> Result<()> {
@@ -1040,7 +1067,7 @@ mod tests {
         let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
 
         // more partitions than may finish at once, so the writer has to wait
-        // for the oldest before it starts another
+        // for one of them before it starts another
         let names: Vec<String> = (0..40).map(|index| format!("p{index:02}")).collect();
         let values: Vec<&str> = names.iter().flat_map(|name| [name.as_str(); 2]).collect();
         let report = writer
@@ -1065,6 +1092,56 @@ mod tests {
                 .all(|output| output.rows_written == 2)
         );
         assert_eq!(state.lock().unwrap().active, 0);
+    }
+
+    #[tokio::test]
+    async fn sort_single_slow_sink_does_not_hold_up_later_partitions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pattern = temporary.path().join("{{category}}.arrow");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new(ScriptedState {
+            hold_finish: Some(("a.arrow".to_owned(), Arc::clone(&release))),
+            ..ScriptedState::default()
+        }));
+        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let write = tokio::spawn(async move {
+            writer
+                .write_sort_single(partition_stream(&names), 2)
+                .await
+                .unwrap()
+        });
+
+        // two may finish at once, and `a` is one of them until it is released
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !state
+                .lock()
+                .unwrap()
+                .events
+                .contains(&"finish:f.arrow".to_owned())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("later partitions finish while the first is still completing");
+        release.notify_one();
+        let report = write.await.unwrap();
+
+        let reported: Vec<&str> = report
+            .outputs()
+            .iter()
+            .map(|output| {
+                let location = &output.durable_locations[0];
+                &location[location.rfind('/').unwrap() + 1..]
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                "a.arrow", "b.arrow", "c.arrow", "d.arrow", "e.arrow", "f.arrow"
+            ]
+        );
     }
 
     #[tokio::test]

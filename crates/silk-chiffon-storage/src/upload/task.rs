@@ -5,9 +5,9 @@ use std::fmt;
 use anyhow::{Context, Error, Result};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use super::ObjectUpload;
+use crate::UploadedObject;
 
 fn with_cleanup_error(primary: Error, cleanup: Option<Error>) -> Error {
     match cleanup {
@@ -92,7 +92,7 @@ where
     }
 
     /// Joins the producer, then completes its upload if the operation was not cancelled.
-    pub async fn finish(mut self) -> Result<(T, Url)> {
+    pub async fn finish(mut self) -> Result<(T, UploadedObject)> {
         let task = self.task.take().expect("task exists until finish");
         let upload = self.upload.take().expect("upload exists until finish");
         let mut task_result = task
@@ -109,8 +109,8 @@ where
                 return Err(with_cleanup_error(primary, cleanup));
             }
         };
-        let url = upload.complete().await?;
-        Ok((value, url))
+        let object = upload.complete().await?;
+        Ok((value, object))
     }
 
     /// Cancels and joins the producer while aborting its upload.

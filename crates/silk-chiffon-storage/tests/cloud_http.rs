@@ -505,6 +505,54 @@ async fn gcs_retries_reads_puts_and_multipart_parts_offline() {
     server.shutdown().await;
 }
 
+#[cfg(feature = "gcs")]
+#[tokio::test]
+async fn gcs_upload_requests_carry_their_crc32c_offline() {
+    fn goog_hashes(requests: &[RequestRecord]) -> Vec<(Method, Option<&str>)> {
+        requests
+            .iter()
+            .map(|request| {
+                let hash = request
+                    .headers
+                    .get("x-goog-hash")
+                    .map(|value| value.to_str().unwrap());
+                (request.method.clone(), hash)
+            })
+            .collect()
+    }
+
+    let server = MockServer::new().await;
+    let storage = gcs_session(&server, "2s");
+    assert_put_retry(storage, "gs://bucket/put", &server, true).await;
+    // CRC-32C of "data", on the first attempt and on its retry.
+    assert_eq!(
+        goog_hashes(&server.requests()),
+        [
+            (Method::PUT, Some("crc32c=rth90Q==")),
+            (Method::PUT, Some("crc32c=rth90Q=="))
+        ]
+    );
+    server.shutdown().await;
+
+    let server = MockServer::new().await;
+    let storage = gcs_session(&server, "2s");
+    assert_multipart_part_retry_and_abort(storage, "gs://bucket/object", &server, true).await;
+    // CRC-32C of "part" on both attempts of the part; the initiate, complete, and abort requests
+    // carry no object bytes.
+    assert_eq!(
+        goog_hashes(&server.requests()),
+        [
+            (Method::POST, None),
+            (Method::PUT, Some("crc32c=cP5/Xg==")),
+            (Method::PUT, Some("crc32c=cP5/Xg==")),
+            (Method::POST, None),
+            (Method::POST, None),
+            (Method::DELETE, None),
+        ]
+    );
+    server.shutdown().await;
+}
+
 #[cfg(feature = "s3")]
 #[tokio::test]
 async fn s3_retries_reads_puts_and_multipart_parts_offline() {

@@ -48,6 +48,7 @@ mod error;
 #[cfg(feature = "gcs")]
 pub mod gcs;
 mod handle;
+mod hash;
 mod input;
 pub mod local;
 mod location;
@@ -67,6 +68,7 @@ pub use backend::{
 };
 pub use error::StorageError;
 pub use handle::{InputHandle, OutputTarget, PreparedOutputTarget};
+pub use hash::{HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
 pub use input::InputObject;
 pub use location::{Location, LocationInput};
 pub use object_store::RetryConfig;

@@ -1,5 +1,7 @@
 //! Policies applied before a format opens one output sink.
 
+use crate::HashAlgorithms;
+
 /// How target preparation treats an object observed before writing begins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExistingOutput {
@@ -14,6 +16,7 @@ pub enum ExistingOutput {
 pub struct OutputPreparation {
     existing_output: ExistingOutput,
     create_parent_directories: bool,
+    hashes: HashAlgorithms,
 }
 
 impl OutputPreparation {
@@ -22,7 +25,14 @@ impl OutputPreparation {
         Self {
             existing_output,
             create_parent_directories,
+            hashes: HashAlgorithms::NONE,
         }
+    }
+
+    /// Selects the digests the target's upload computes over the bytes it writes.
+    pub const fn with_hashes(mut self, hashes: HashAlgorithms) -> Self {
+        self.hashes = hashes;
+        self
     }
 
     /// Returns the advisory external-object policy.
@@ -33,5 +43,10 @@ impl OutputPreparation {
     /// Returns whether a backend should create missing parent directories.
     pub const fn create_parent_directories(self) -> bool {
         self.create_parent_directories
+    }
+
+    /// Returns the digests the target's upload computes.
+    pub const fn hashes(self) -> HashAlgorithms {
+        self.hashes
     }
 }

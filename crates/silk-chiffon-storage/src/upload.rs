@@ -23,10 +23,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{PreparedOutputTarget, handle::StorageHandle};
+use crate::{
+    HashAlgorithms, PreparedOutputTarget, UploadedObject, handle::StorageHandle, hash::ObjectHasher,
+};
 
 const DEFAULT_PART_SIZE: usize = 10 * 1024 * 1024;
 const DEFAULT_MAX_IN_FLIGHT_PARTS: usize = 8;
+/// Chunks smaller than this are copied together before a request takes them.
+const MIN_SEGMENT: usize = 1024 * 1024;
 
 /// Parsed command-line settings for storage-owned object uploads.
 #[derive(Args, Clone, Debug)]
@@ -133,11 +137,11 @@ enum TerminalAction {
 struct ActiveUpload {
     terminal: Option<oneshot::Sender<TerminalAction>>,
     cancellation: CancellationToken,
-    task: JoinHandle<Result<Option<Url>, ObjectUploadError>>,
+    task: JoinHandle<Result<Option<UploadedObject>, ObjectUploadError>>,
 }
 
 impl ActiveUpload {
-    async fn complete(mut self, target: &Url) -> Result<Url, ObjectUploadError> {
+    async fn complete(mut self, target: &Url) -> Result<UploadedObject, ObjectUploadError> {
         let terminal_sent = self
             .terminal
             .take()
@@ -182,7 +186,7 @@ impl ActiveUpload {
         }
     }
 
-    async fn join(self, target: &Url) -> Result<Option<Url>, ObjectUploadError> {
+    async fn join(self, target: &Url) -> Result<Option<UploadedObject>, ObjectUploadError> {
         self.task.await.map_err(|source| ObjectUploadError::Task {
             target: target.clone(),
             source,
@@ -212,13 +216,14 @@ impl fmt::Debug for ObjectUpload {
 impl ObjectUpload {
     /// Creates an upload for one prepared output target.
     pub fn new(target: PreparedOutputTarget) -> Self {
+        let hashes = target.hashes();
         let handle = target.into_handle();
         let target = handle.url().clone();
         let settings = handle.object_upload_context.settings;
         Self {
             target,
             settings,
-            worker: Some(UploadWorker::new(handle)),
+            worker: Some(UploadWorker::new(handle, hashes)),
             active: None,
             direct_writer: None,
         }
@@ -283,8 +288,8 @@ impl ObjectUpload {
         Ok(self.start_worker())
     }
 
-    /// Makes the object durable and returns its canonical target URL.
-    pub async fn complete(mut self) -> Result<Url, ObjectUploadError> {
+    /// Makes the object durable and returns its canonical URL with the size and digests of its bytes.
+    pub async fn complete(mut self) -> Result<UploadedObject, ObjectUploadError> {
         self.direct_writer.take();
         if let Some(worker) = self.worker.take() {
             return worker.complete().await;
@@ -377,7 +382,7 @@ async fn run_upload(
     mut bytes: mpsc::Receiver<Bytes>,
     mut terminal: oneshot::Receiver<TerminalAction>,
     cancellation: CancellationToken,
-) -> Result<Option<Url>, ObjectUploadError> {
+) -> Result<Option<UploadedObject>, ObjectUploadError> {
     loop {
         tokio::select! {
             biased;
@@ -417,8 +422,9 @@ struct UploadWorker {
     target: Url,
     settings: ObjectUploadSettings,
     part_permits: Arc<Semaphore>,
-    buffer: BytesMut,
+    buffer: RequestBuffer,
     multipart: Option<MultipartState>,
+    hasher: ObjectHasher,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -434,15 +440,16 @@ impl WriteProgress {
 }
 
 impl UploadWorker {
-    fn new(handle: StorageHandle) -> Self {
+    fn new(handle: StorageHandle, hashes: HashAlgorithms) -> Self {
         let context = Arc::clone(&handle.object_upload_context);
         Self {
             target: handle.url().clone(),
             handle,
             settings: context.settings,
             part_permits: Arc::clone(&context.part_permits),
-            buffer: BytesMut::new(),
+            buffer: RequestBuffer::default(),
             multipart: None,
+            hasher: ObjectHasher::new(hashes),
         }
     }
 
@@ -457,7 +464,7 @@ impl UploadWorker {
         if self.multipart.is_none()
             && self.buffer.len().saturating_add(bytes.len()) < self.settings.part_size.get()
         {
-            self.buffer.extend_from_slice(&bytes);
+            self.buffer.push(bytes, &mut self.hasher);
             return Ok(WriteProgress::Written);
         }
 
@@ -471,20 +478,14 @@ impl UploadWorker {
                     target: self.target.clone(),
                     source: source.into(),
                 })?;
+            // the buffer is still under one part, so it becomes the first part's start
             self.multipart = Some(MultipartState::new(
                 upload,
                 self.settings,
                 Arc::clone(&self.part_permits),
+                std::mem::take(&mut self.buffer),
             ));
             if cancellation.is_cancelled() {
-                return Ok(WriteProgress::Cancelled);
-            }
-            let buffered = self.buffer.split().freeze();
-            if self
-                .write_multipart(buffered, cancellation)
-                .await?
-                .is_cancelled()
-            {
                 return Ok(WriteProgress::Cancelled);
             }
         }
@@ -501,7 +502,7 @@ impl UploadWorker {
             .multipart
             .as_mut()
             .expect("created before multipart writes")
-            .write(bytes, cancellation)
+            .write(bytes, &mut self.hasher, cancellation)
             .await;
         match result {
             Ok(progress) => Ok(progress),
@@ -515,33 +516,48 @@ impl UploadWorker {
         }
     }
 
-    async fn complete(mut self) -> Result<Url, ObjectUploadError> {
+    async fn complete(mut self) -> Result<UploadedObject, ObjectUploadError> {
         if self.multipart.is_none() {
-            self.handle
-                .object_store()
-                .put(self.handle.object_path(), self.buffer.freeze().into())
-                .await
+            let payload = self.buffer.take(&mut self.hasher);
+            let hasher = std::mem::take(&mut self.hasher);
+            let store = self.handle.object_store();
+            let (put, described) = tokio::join!(
+                store.put(self.handle.object_path(), payload),
+                hasher.finish(self.target.clone()),
+            );
+            return put
+                .map_err(anyhow::Error::from)
+                .and_then(|_| described.map_err(anyhow::Error::from))
                 .map_err(|source| ObjectUploadError::Complete {
                     target: self.target.clone(),
-                    source: source.into(),
-                })?;
-            return Ok(self.target);
+                    source,
+                });
         }
 
-        let result = self
-            .multipart
-            .as_mut()
-            .expect("checked above")
-            .complete()
-            .await;
-        if let Err(primary) = result {
-            let cleanup = self.abort_multipart().await.err();
-            return Err(ObjectUploadError::Complete {
-                target: self.target.clone(),
-                source: primary_with_cleanup(primary, cleanup),
-            });
+        match self.complete_multipart().await {
+            Ok(object) => Ok(object),
+            Err(primary) => {
+                let cleanup = self.abort_multipart().await.err();
+                Err(ObjectUploadError::Complete {
+                    target: self.target.clone(),
+                    source: primary_with_cleanup(primary, cleanup),
+                })
+            }
         }
-        Ok(self.target)
+    }
+
+    /// Uploads the last part, then completes the object once every part is
+    /// uploaded and hashed.
+    async fn complete_multipart(&mut self) -> anyhow::Result<UploadedObject> {
+        let multipart = self.multipart.as_mut().expect("checked by the caller");
+        multipart.start_last_part(&mut self.hasher).await?;
+        let hasher = std::mem::take(&mut self.hasher);
+        let (parts, described) =
+            tokio::join!(multipart.join_parts(), hasher.finish(self.target.clone()));
+        parts?;
+        let object = described?;
+        multipart.complete().await?;
+        Ok(object)
     }
 
     async fn abort(&mut self) -> Result<(), ObjectUploadError> {
@@ -565,7 +581,7 @@ struct MultipartState {
     upload: Box<dyn MultipartUpload>,
     settings: ObjectUploadSettings,
     part_permits: Arc<Semaphore>,
-    buffer: BytesMut,
+    buffer: RequestBuffer,
     tasks: JoinSet<object_store::Result<()>>,
 }
 
@@ -574,12 +590,13 @@ impl MultipartState {
         upload: Box<dyn MultipartUpload>,
         settings: ObjectUploadSettings,
         part_permits: Arc<Semaphore>,
+        buffer: RequestBuffer,
     ) -> Self {
         Self {
             upload,
             settings,
             part_permits,
-            buffer: BytesMut::new(),
+            buffer,
             tasks: JoinSet::new(),
         }
     }
@@ -587,6 +604,7 @@ impl MultipartState {
     async fn write(
         &mut self,
         mut bytes: Bytes,
+        hasher: &mut ObjectHasher,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<WriteProgress> {
         let part_size = self.settings.part_size.get();
@@ -596,11 +614,11 @@ impl MultipartState {
             }
             let remaining = part_size - self.buffer.len();
             let length = bytes.len().min(remaining);
-            self.buffer.extend_from_slice(&bytes.split_to(length));
+            self.buffer.push(bytes.split_to(length), hasher);
             if self.buffer.len() == part_size {
-                let payload = self.buffer.split().freeze();
+                let payload = self.buffer.take(hasher);
                 if self
-                    .start_part_or_cancel(payload, cancellation)
+                    .start_part_or_cancel(payload, hasher, cancellation)
                     .await?
                     .is_cancelled()
                 {
@@ -611,7 +629,11 @@ impl MultipartState {
         Ok(WriteProgress::Written)
     }
 
-    async fn start_part(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+    async fn start_last_part(&mut self, hasher: &mut ObjectHasher) -> anyhow::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let payload = self.buffer.take(hasher);
         while self.tasks.len() >= self.settings.max_in_flight_parts.get() {
             self.join_one().await?;
         }
@@ -619,13 +641,14 @@ impl MultipartState {
             .acquire_owned()
             .await
             .map_err(part_limiter_closed)?;
-        self.spawn_part(bytes, permit);
+        self.spawn_part(payload, permit, hasher);
         Ok(())
     }
 
     async fn start_part_or_cancel(
         &mut self,
-        bytes: Bytes,
+        payload: PutPayload,
+        hasher: &ObjectHasher,
         cancellation: &CancellationToken,
     ) -> anyhow::Result<WriteProgress> {
         while self.tasks.len() >= self.settings.max_in_flight_parts.get() {
@@ -648,14 +671,24 @@ impl MultipartState {
         if cancellation.is_cancelled() {
             return Ok(WriteProgress::Cancelled);
         }
-        self.spawn_part(bytes, permit);
+        self.spawn_part(payload, permit, hasher);
         Ok(WriteProgress::Written)
     }
 
-    fn spawn_part(&mut self, bytes: Bytes, permit: OwnedSemaphorePermit) {
-        let part = self.upload.put_part(PutPayload::from_bytes(bytes));
+    /// Uploads one part. Its slot returns once the part is uploaded and every
+    /// hashing lane has passed it, so a lane that falls behind holds slots as a
+    /// slow upload would.
+    fn spawn_part(
+        &mut self,
+        payload: PutPayload,
+        permit: OwnedSemaphorePermit,
+        hasher: &ObjectHasher,
+    ) {
+        let slot = Arc::new(permit);
+        hasher.hold(&slot);
+        let part = self.upload.put_part(payload);
         self.tasks.spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             part.await
         });
     }
@@ -668,14 +701,14 @@ impl MultipartState {
         Ok(())
     }
 
-    async fn complete(&mut self) -> anyhow::Result<()> {
-        if !self.buffer.is_empty() {
-            let bytes = self.buffer.split().freeze();
-            self.start_part(bytes).await?;
-        }
+    async fn join_parts(&mut self) -> anyhow::Result<()> {
         while !self.tasks.is_empty() {
             self.join_one().await?;
         }
+        Ok(())
+    }
+
+    async fn complete(&mut self) -> anyhow::Result<()> {
         self.upload.complete().await?;
         Ok(())
     }
@@ -684,6 +717,61 @@ impl MultipartState {
         self.tasks.shutdown().await;
         self.upload.abort().await?;
         Ok(())
+    }
+}
+
+/// Bytes for the next request, kept in the chunks they arrived in.
+///
+/// The format writers send chunks they copied for the upload, so the request
+/// can send them as they are, and the hashing lanes read that same memory.
+/// Chunks under [`MIN_SEGMENT`] are copied together first, so many small writes
+/// don't make a request of many small slices.
+#[derive(Default)]
+struct RequestBuffer {
+    segments: Vec<Bytes>,
+    small: BytesMut,
+    len: usize,
+}
+
+impl RequestBuffer {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, bytes: Bytes, hasher: &mut ObjectHasher) {
+        self.len += bytes.len();
+        if bytes.len() < MIN_SEGMENT {
+            self.small.extend_from_slice(&bytes);
+            if self.small.len() >= MIN_SEGMENT {
+                self.seal_small(hasher);
+            }
+        } else {
+            self.seal_small(hasher);
+            self.seal(bytes, hasher);
+        }
+    }
+
+    /// Hands every byte to `hasher` and returns them as one request body.
+    fn take(&mut self, hasher: &mut ObjectHasher) -> PutPayload {
+        self.seal_small(hasher);
+        self.len = 0;
+        self.segments.drain(..).collect()
+    }
+
+    fn seal_small(&mut self, hasher: &mut ObjectHasher) {
+        if !self.small.is_empty() {
+            let segment = std::mem::take(&mut self.small).freeze();
+            self.seal(segment, hasher);
+        }
+    }
+
+    fn seal(&mut self, segment: Bytes, hasher: &mut ObjectHasher) {
+        hasher.update(&segment);
+        self.segments.push(segment);
     }
 }
 
