@@ -199,7 +199,7 @@ Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base6
 
 Each digest of a file is computed in write order on one core at a time, and the file completes only once its digests are done. On a 30-vCPU cloud VM with 15 cores, one core computed MD5 at about 0.55 GB/s, SHA-1 and SHA-256 at 1.7 to 1.8 GB/s, and CRC-32C at about 17 GB/s.
 
-With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB.
+With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB. Those runs wrote 1,048,576-row groups, the default before 122,880.
 
 ### Reshape with SQL
 
@@ -217,7 +217,7 @@ silk-chiffon transform --from data.arrow --to compact.parquet \
 
 ### Tune the Parquet output
 
-Compression, row-group size, statistics, and bloom filters are all yours to set. Bloom filters turn on automatically for the low-cardinality columns that keep dictionary encoding. Override a column by hand when you already know its cardinality:
+Compression, row-group size, statistics, and bloom filters are all yours to set. A row group holds at most 122,880 rows by default. That is DuckDB's row group size, and 15 of DataFusion's 8,192-row batches. Smaller groups let a reader skip more of a file by their statistics when it filters on a column the file is sorted or clustered by. Raise it with `--parquet-row-group-size` for files that are only ever scanned whole. Bloom filters turn on automatically for the low-cardinality columns that keep dictionary encoding. Override a column by hand when you already know its cardinality:
 
 ```bash
 silk-chiffon transform --from logs.arrow --to logs.parquet \

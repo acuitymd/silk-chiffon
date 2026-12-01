@@ -500,7 +500,7 @@ Examples:
   Controls how many row groups can be actively encoding at once. Higher values increase parallelism but use more memory. Each row group encodes its columns in parallel using --parquet-column-encoding-threads. Defaults to 4.
 - `--parquet-row-group-size <PARQUET_ROW_GROUP_SIZE>` — Maximum number of rows per Parquet row group.
 
-  Default: 122880, DuckDB's row group size.
+  Default: 122880, DuckDB's row group size and 15 of DataFusion's 8192-row batches.
 - `--parquet-sorted-metadata` — Embed metadata indicating that the file's data is sorted.
 
   Requires --sort-by to be set.

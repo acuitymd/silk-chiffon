@@ -977,7 +977,8 @@ pub(crate) struct TransformArgs {
 
     /// Maximum number of rows per Parquet row group.
     ///
-    /// Default: 122880, DuckDB's row group size.
+    /// Default: 122880, DuckDB's row group size and 15 of DataFusion's 8192-row
+    /// batches.
     #[arg(long, help_heading = "Parquet Options", value_parser = parse_positive)]
     pub(crate) parquet_row_group_size: Option<usize>,
 
