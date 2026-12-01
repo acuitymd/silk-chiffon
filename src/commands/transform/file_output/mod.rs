@@ -39,6 +39,7 @@ pub(super) enum FileOutputRequest {
         exclude_columns: Vec<String>,
         create_dirs: bool,
         overwrite: bool,
+        hashes: HashAlgorithms,
     },
     Template {
         pattern: String,
@@ -85,13 +86,17 @@ impl<'a> FileOutputBinder<'a> {
                 exclude_columns,
                 create_dirs,
                 overwrite,
+                hashes,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 let location = LocationInput::parse(&reference)
                     .with_context(|| format!("while parsing exact file output {reference:?}"))?;
                 let target = self
                     .storage
-                    .prepare_output_target(&location, &output_preparation(overwrite, create_dirs))
+                    .prepare_output_target(
+                        &location,
+                        &output_preparation(overwrite, create_dirs).with_hashes(hashes),
+                    )
                     .await
                     .with_context(|| format!("while preparing exact file output {reference:?}"))?;
                 let format = self.format_for_target(&target, &reference)?;

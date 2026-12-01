@@ -887,18 +887,12 @@ struct TransformArgs {
     #[arg(long, requires = "by", help_heading = "Partitioning")]
     pub max_open_partitions: Option<usize>,
 
-    /// List the output files after creation (only with --to-many).
-    #[arg(
-        long,
-        short = 'l',
-        value_enum,
-        requires = "to_many",
-        help_heading = "Partitioning"
-    )]
+    /// List the output files after they are written, with --to or --to-many.
+    #[arg(long, short = 'l', value_enum, help_heading = "Output Behavior")]
     pub list_outputs: Option<PresentationMode>,
 
     /// Write output file listing to a file instead of stdout.
-    #[arg(long, requires = "list_outputs", help_heading = "Partitioning")]
+    #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
     pub list_outputs_file: Option<Utf8PathBuf>,
 
     /// Add these digests of each output file to the output listing (comma-separated).
@@ -909,7 +903,7 @@ struct TransformArgs {
         value_enum,
         value_delimiter = ',',
         requires = "list_outputs",
-        help_heading = "Partitioning"
+        help_heading = "Output Behavior"
     )]
     pub output_hash: Vec<silk_chiffon_storage::HashAlgorithm>,
 

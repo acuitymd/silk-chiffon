@@ -790,6 +790,57 @@ fn test_list_outputs_json_reports_each_files_size_and_digests() {
 }
 
 #[test]
+fn test_list_outputs_json_reports_a_single_outputs_size_and_digests() {
+    use md5::{Digest, Md5};
+
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_path = temp_dir.path().join("output.parquet");
+
+    let batch = TestBatch::simple_with(&[1, 2, 3], &["a", "b", "a"]);
+    TestFile::write_arrow_batch(&input, &batch);
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to",
+            output_path.to_str().unwrap(),
+            "--list-outputs",
+            "json",
+            "--output-hash",
+            "md5,crc32c",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let files: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    let bytes = std::fs::read(&output_path).unwrap();
+    let md5: String = Md5::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    assert_eq!(
+        file["durable_locations"][0],
+        url::Url::from_file_path(&output_path).unwrap().as_str()
+    );
+    assert_eq!(file["rows_written"], 3);
+    assert_eq!(file["bytes_written"], bytes.len());
+    assert_eq!(file["hashes"]["md5"], md5);
+    assert_eq!(file["hashes"]["crc32c"].as_str().unwrap().len(), 8);
+    assert_eq!(file["partition_fields"], serde_json::json!([]));
+}
+
+#[test]
 fn test_empty_query_result() {
     let temp_dir = TempDir::new().unwrap();
     let input = temp_dir.path().join("input.arrow");

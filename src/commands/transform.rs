@@ -353,6 +353,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
             exclude_columns,
             create_dirs,
             overwrite,
+            hashes: output_hash,
         },
         (None, Some(pattern)) => FileOutputRequest::Template {
             pattern,
