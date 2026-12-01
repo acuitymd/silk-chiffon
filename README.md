@@ -187,19 +187,24 @@ Object uploads use a 10 MiB adaptive single-put threshold and multipart part siz
 
 Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of them, so Cloud Storage rejects a request whose bytes don't match it.
 
-`--list-outputs json` or `--list-outputs text` lists each file written, with its partition values, row count, and size in bytes (`bytes_written` in JSON). `--output-hash` adds digests of each file under `hashes`, and takes any of `md5`, `crc32c`, `sha1`, and `sha256`. The digests are computed from the bytes as they are written, so nothing has to read the files back:
+### List the files written
+
+`--list-outputs json` or `--list-outputs text` lists each file that `--to` or `--to-many` wrote: its location, row count, and size in bytes (`bytes_written` in JSON), plus its partition values for `--to-many`. `--output-hash` adds digests of each file under `hashes`, and takes any of `md5`, `crc32c`, `sha1`, and `sha256`. The digests are computed from the bytes as they are written, so nothing has to read the files back:
 
 ```bash
-silk-chiffon transform --from events.arrow \
-  --to-many 'by-date/{{year}}/{{month}}.parquet' --by year,month \
+silk-chiffon transform --from events.arrow --to events.parquet \
   --list-outputs json --output-hash md5,crc32c
 ```
+
+With `--to` or `--to-many`, the JSON is an array of files. For `--to` it holds the one file, whose `partition_fields` is empty. When writing fails, the listing still names the files completed before the failure, which for `--to` is none.
+
+`--list-outputs-file` writes the listing to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
 
 Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base64, and keeps no MD5 for an object uploaded in parts, which is any object of at least `--object-store-upload-part-size`. To compare such an object with Cloud Storage's own metadata, use `crc32c`.
 
 Each digest of a file is computed in write order on one core at a time, and the file completes only once its digests are done. On a 30-vCPU cloud VM with 15 cores, one core computed MD5 at about 0.55 GB/s, SHA-1 and SHA-256 at 1.7 to 1.8 GB/s, and CRC-32C at about 17 GB/s.
 
-With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB.
+With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB. Both runs used `--to-many`, and no `--to` run was measured.
 
 ### Reshape with SQL
 

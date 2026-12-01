@@ -186,7 +186,7 @@ Examples:
     Like nosort-multi but caps the number of simultaneously open partition writers. When the cap is hit, the least-recently-written partition is finalized. If that partition reappears, `file_number` advances and the complete template is rendered again. Requires a direct unconditional `{{ file_number }}` interpolation in `--to-many`. Best for high-cardinality partitions where sorting is too expensive. Per-writer concurrency is minimized (sequential encoding) since parallelism comes from having many partition writers active simultaneously
 
 - `--max-open-partitions <MAX_OPEN_PARTITIONS>` — Maximum number of partition output sinks to keep open simultaneously. When this limit is reached, the least-recently-written partition is finalized. Only used with --partition-strategy=nosort-evict. Defaults to 100
-- `-l`, `--list-outputs <LIST_OUTPUTS>` — List the output files after creation (only with --to-many)
+- `-l`, `--list-outputs <LIST_OUTPUTS>` — List the output files after they are written, with --to or --to-many
 
   Possible values:
   - `text`:
@@ -194,7 +194,9 @@ Examples:
   - `json`:
     Structured JSON selected by the host CLI
 
-- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout
+- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout.
+
+  Refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The outputs stay, and the transform fails without a listing.
 - `--output-hash <OUTPUT_HASH>` — Add these digests of each output file to the output listing (comma-separated).
 
   Each digest is computed from the bytes as they are written, so nothing is read back.
