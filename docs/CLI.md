@@ -194,7 +194,9 @@ Examples:
   - `json`:
     Structured JSON selected by the host CLI
 
-- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout
+- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout.
+
+  Refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The outputs stay, and the transform fails without a listing.
 - `--output-hash <OUTPUT_HASH>` — Add these digests of each output file to the output listing (comma-separated).
 
   Each digest is computed from the bytes as they are written, so nothing is read back.

@@ -95,7 +95,7 @@ impl<'a> FileOutputBinder<'a> {
                     .storage
                     .prepare_output_target(
                         &location,
-                        &output_preparation(overwrite, create_dirs).with_hashes(hashes),
+                        &output_preparation(overwrite, create_dirs, hashes),
                     )
                     .await
                     .with_context(|| format!("while preparing exact file output {reference:?}"))?;
@@ -170,7 +170,7 @@ impl<'a> FileOutputBinder<'a> {
                         partition_fields,
                         template,
                         exclude_columns,
-                        preparation: output_preparation(overwrite, create_dirs).with_hashes(hashes),
+                        preparation: output_preparation(overwrite, create_dirs, hashes),
                     },
                     strategy,
                     max_open,
@@ -789,7 +789,11 @@ impl PartitionProjection {
     }
 }
 
-fn output_preparation(overwrite: bool, create_dirs: bool) -> OutputPreparation {
+fn output_preparation(
+    overwrite: bool,
+    create_dirs: bool,
+    hashes: HashAlgorithms,
+) -> OutputPreparation {
     OutputPreparation::new(
         if overwrite {
             ExistingOutput::Allow
@@ -798,6 +802,7 @@ fn output_preparation(overwrite: bool, create_dirs: bool) -> OutputPreparation {
         },
         create_dirs,
     )
+    .with_hashes(hashes)
 }
 
 fn completed_output(

@@ -198,6 +198,8 @@ silk-chiffon transform --from events.arrow --to events.parquet \
 
 With `--to` or `--to-many`, the JSON is an array of files. For `--to` it holds the one file, whose `partition_fields` is empty. When writing fails, the listing still names the files completed before the failure, which for `--to` is none.
 
+`--list-outputs-file` writes the listing to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
+
 Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base64, and keeps no MD5 for an object uploaded in parts, which is any object of at least `--object-store-upload-part-size`. To compare such an object with Cloud Storage's own metadata, use `crc32c`.
 
 Each digest of a file is computed in write order on one core at a time, and the file completes only once its digests are done. On a 30-vCPU cloud VM with 15 cores, one core computed MD5 at about 0.55 GB/s, SHA-1 and SHA-256 at 1.7 to 1.8 GB/s, and CRC-32C at about 17 GB/s.

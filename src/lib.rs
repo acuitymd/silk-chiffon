@@ -892,6 +892,9 @@ struct TransformArgs {
     pub list_outputs: Option<PresentationMode>,
 
     /// Write output file listing to a file instead of stdout.
+    ///
+    /// Refuses a path that resolves to a file the transform wrote, after following
+    /// symlinks and `..`. The outputs stay, and the transform fails without a listing.
     #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
     pub list_outputs_file: Option<Utf8PathBuf>,
 

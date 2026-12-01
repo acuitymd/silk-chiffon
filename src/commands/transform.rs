@@ -492,11 +492,9 @@ fn print_output_files(
     output_path: Option<&Utf8Path>,
 ) -> Result<()> {
     let output = match mode {
+        // an empty file, so a listing file from an earlier run doesn't survive
+        PresentationMode::Text if report.outputs().is_empty() => String::new(),
         PresentationMode::Text => {
-            if report.outputs().is_empty() {
-                return Ok(());
-            }
-
             let mut builder = Builder::default();
 
             let mut header: Vec<String> = report
@@ -564,11 +562,34 @@ fn print_output_files(
     };
 
     if let Some(path) = output_path {
+        refuse_listing_over_output(report, path)?;
         std::fs::write(path, output)?;
-    } else {
+    } else if !output.is_empty() {
         println!("{}", output);
     }
 
+    Ok(())
+}
+
+/// Refuses a listing file that resolves to an output this transform wrote, since
+/// writing the listing would replace that output. Both sides are canonicalized,
+/// so `..` and symlinks don't hide a match.
+fn refuse_listing_over_output(report: &FileOutputReport, path: &Utf8Path) -> Result<()> {
+    // a completed output exists, so a listing path that doesn't can't be one
+    let Ok(listing) = std::fs::canonicalize(path) else {
+        return Ok(());
+    };
+    let names_an_output = report
+        .outputs()
+        .iter()
+        .flat_map(|output| &output.durable_locations)
+        .filter_map(|location| url::Url::parse(location).ok()?.to_file_path().ok())
+        .any(|output| std::fs::canonicalize(output).is_ok_and(|output| output == listing));
+    if names_an_output {
+        anyhow::bail!(
+            "--list-outputs-file {path:?} is an output of this transform; not overwriting it"
+        );
+    }
     Ok(())
 }
 

@@ -837,7 +837,74 @@ fn test_list_outputs_json_reports_a_single_outputs_size_and_digests() {
     assert_eq!(file["bytes_written"], bytes.len());
     assert_eq!(file["hashes"]["md5"], md5);
     assert_eq!(file["hashes"]["crc32c"].as_str().unwrap().len(), 8);
+    assert_eq!(file["hashes"].as_object().unwrap().len(), 2);
     assert_eq!(file["partition_fields"], serde_json::json!([]));
+}
+
+#[test]
+fn test_list_outputs_file_refuses_to_replace_an_output() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_path = temp_dir.path().join("output.arrow");
+
+    let batch = TestBatch::simple_with(&[1, 2, 3], &["a", "b", "a"]);
+    TestFile::write_arrow_batch(&input, &batch);
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to",
+            output_path.to_str().unwrap(),
+            "--list-outputs",
+            "json",
+            "--list-outputs-file",
+            output_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is an output of this transform"),
+        "{stderr}"
+    );
+    assert_eq!(count_rows(&TestFile::read_arrow(&output_path)), 3);
+}
+
+#[test]
+fn test_empty_text_listing_empties_the_listing_file() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_template = temp_dir.path().join("{{name}}.arrow");
+    let listing = temp_dir.path().join("listing.txt");
+
+    let batch = TestBatch::simple_with(&[1, 2, 3], &["a", "b", "a"]);
+    TestFile::write_arrow_batch(&input, &batch);
+    std::fs::write(&listing, "a listing from an earlier run").unwrap();
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to-many",
+            output_template.to_str().unwrap(),
+            "--by",
+            "name",
+            "--query",
+            "SELECT * FROM data WHERE id > 100",
+            "--list-outputs",
+            "text",
+            "--list-outputs-file",
+            listing.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(std::fs::read_to_string(&listing).unwrap(), "");
 }
 
 #[test]
