@@ -26,7 +26,7 @@ use crate::{
     resources::CommandResources,
     retry::{
         BackoffPolicy, JitterSource, ReadRowsFailure, RetryBudget, RetryDecision, RetryReason,
-        Sleeper, classify_read_rows,
+        Sleeper, StatusDetails, classify_read_rows,
     },
     session::StreamName,
     snapshot::MonotonicClock,
@@ -163,6 +163,7 @@ pub(crate) fn read_rows_stream(
             1,
             AcceptedOffset::default(),
             RetryReason::LocalResource,
+            None,
         )
     })?;
     let started = partition.resources.clock.elapsed();
@@ -179,6 +180,7 @@ pub(crate) fn read_rows_stream(
             1,
             AcceptedOffset::default(),
             RetryReason::LocalResource,
+            None,
         )
     })?;
     let reservation = MemoryConsumer::new(format!(
@@ -437,14 +439,14 @@ impl ReadRowsStreamState {
     async fn retry_or_fail(&mut self, failure: AttemptFailure) -> datafusion::common::Result<()> {
         let now = self.resources.clock.elapsed();
         if now >= self.retry_budget.effective_deadline() {
-            return Err(self.error(self.deadline_reason()));
+            return Err(self.failure_error(self.deadline_reason(), &failure));
         }
         if let AttemptFailure::Terminal(reason) = failure {
             return Err(self.error(reason));
         }
         let decision = failure.decision();
         if let RetryDecision::Permanent { reason, .. } = decision {
-            return Err(self.error(reason));
+            return Err(self.failure_error(reason, &failure));
         }
         if let Some(started) = self.accepted_progress_started {
             let elapsed = now
@@ -479,7 +481,7 @@ impl ReadRowsStreamState {
                 self.rpc_attempt,
                 retry_delay,
             )
-            .map_err(|_| self.error(RetryReason::RetryBudgetExhausted))?;
+            .map_err(|_| self.failure_error(RetryReason::RetryBudgetExhausted, &failure))?;
         self.metrics.retries.add(1);
         #[cfg(test)]
         self.transition(crate::fault::Phase::RetryDelay)
@@ -517,7 +519,25 @@ impl ReadRowsStreamState {
     }
 
     fn error(&self, reason: RetryReason) -> DataFusionError {
-        stream_error(self.ordinal, self.rpc_attempt, self.accepted_offset, reason)
+        stream_error(
+            self.ordinal,
+            self.rpc_attempt,
+            self.accepted_offset,
+            reason,
+            None,
+        )
+    }
+
+    /// Like [`Self::error`], but carries the gRPC status of the failed attempt, if any, so the
+    /// final error says what BigQuery actually returned.
+    fn failure_error(&self, reason: RetryReason, failure: &AttemptFailure) -> DataFusionError {
+        stream_error(
+            self.ordinal,
+            self.rpc_attempt,
+            self.accepted_offset,
+            reason,
+            failure.status().map(GrpcStatusContext::from_status),
+        )
     }
 
     #[cfg(test)]
@@ -560,6 +580,15 @@ enum AttemptFailure {
 }
 
 impl AttemptFailure {
+    fn status(&self) -> Option<&tonic::Status> {
+        match self {
+            Self::Transport(StorageTransportError::Status(status)) | Self::Status(status) => {
+                Some(status)
+            }
+            _ => None,
+        }
+    }
+
     fn decision(&self) -> RetryDecision {
         match self {
             Self::Transport(StorageTransportError::Status(status)) | Self::Status(status) => {
@@ -631,6 +660,7 @@ fn stream_error(
     attempt: u32,
     accepted_offset: AcceptedOffset,
     reason: RetryReason,
+    status: Option<GrpcStatusContext>,
 ) -> DataFusionError {
     DataFusionError::External(Box::new(StreamReadError {
         operation: READ_ROWS_OPERATION,
@@ -638,7 +668,40 @@ fn stream_error(
         attempt,
         accepted_offset,
         reason,
+        status,
     }))
+}
+
+/// The typed parts of a gRPC status worth logging when a ReadRows attempt fails.
+///
+/// The provider's free-text status message is deliberately left out: like stream names and
+/// status detail payloads elsewhere in this crate, it can carry provider identifiers.
+#[derive(Debug)]
+struct GrpcStatusContext {
+    code: tonic::Code,
+    storage_error: Option<&'static str>,
+}
+
+impl GrpcStatusContext {
+    fn from_status(status: &tonic::Status) -> Self {
+        Self {
+            code: status.code(),
+            storage_error: StatusDetails::parse(status)
+                .ok()
+                .and_then(|details| details.storage_error_code())
+                .map(|code| code.as_str_name()),
+        }
+    }
+}
+
+impl fmt::Display for GrpcStatusContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "grpc_code={:?}({})", self.code, self.code as i32)?;
+        if let Some(storage_error) = self.storage_error {
+            write!(formatter, " storage_error={storage_error}")?;
+        }
+        Ok(())
+    }
 }
 
 struct StreamReadError {
@@ -647,6 +710,7 @@ struct StreamReadError {
     attempt: u32,
     accepted_offset: AcceptedOffset,
     reason: RetryReason,
+    status: Option<GrpcStatusContext>,
 }
 
 impl fmt::Display for StreamReadError {
@@ -660,7 +724,11 @@ impl fmt::Display for StreamReadError {
             self.attempt,
             self.accepted_offset.get(),
             reason_name(self.reason)
-        )
+        )?;
+        if let Some(status) = &self.status {
+            write!(formatter, " {status}")?;
+        }
+        Ok(())
     }
 }
 
@@ -673,6 +741,7 @@ impl fmt::Debug for StreamReadError {
             .field("attempt", &self.attempt)
             .field("accepted_offset", &self.accepted_offset)
             .field("reason", &self.reason)
+            .field("status", &self.status)
             .finish()
     }
 }
@@ -1323,6 +1392,67 @@ mod tests {
             .find(|metric| metric.value().name() == "decode_time")
             .unwrap();
         assert!(decode_time.value().as_usize() > 0);
+    }
+
+    #[tokio::test]
+    async fn permanent_grpc_status_error_names_the_code_without_the_provider_message() {
+        use prost::Message;
+
+        use crate::proto::{
+            Any,
+            bigquery_storage::{StorageError, storage_error::StorageErrorCode},
+            rpc::Status as RpcStatus,
+        };
+
+        let storage_error = tonic::Status::with_details(
+            tonic::Code::Unavailable,
+            "provider-message-sentinel",
+            RpcStatus {
+                code: tonic::Code::Unavailable as i32,
+                message: "provider-detail-message-sentinel".to_owned(),
+                details: vec![Any {
+                    type_url: "type.googleapis.com/google.cloud.bigquery.storage.v1.StorageError"
+                        .to_owned(),
+                    value: StorageError {
+                        code: StorageErrorCode::InvalidStreamState as i32,
+                        entity: "secret-stream-name".to_owned(),
+                        error_message: "provider-storage-message-sentinel".to_owned(),
+                    }
+                    .encode_to_vec(),
+                }],
+            }
+            .encode_to_vec()
+            .into(),
+        );
+        let cases = [
+            (
+                tonic::Status::internal("provider-message-sentinel"),
+                "reason=grpc-status grpc_code=Internal(13)",
+            ),
+            (
+                storage_error,
+                "reason=grpc-status grpc_code=Unavailable(14) \
+                 storage_error=INVALID_STREAM_STATE",
+            ),
+        ];
+
+        for (status, suffix) in cases {
+            let fixture = fixture(vec![OpenAction::Status(status)]);
+            let mut batches = read_rows_stream(fixture.partition).unwrap();
+            let error = batches.next().await.unwrap().unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "External error: BigQuery Storage Read operation failed: \
+                     operation=storage.read-rows partition=0 attempt=1 \
+                     accepted_offset=0 {suffix}"
+                )
+            );
+            assert!(!format!("{error:?}").contains("sentinel"));
+            assert!(!format!("{error:?}").contains("secret"));
+            assert_eq!(fixture.rpc.observations().len(), 1);
+        }
     }
 
     #[test]
