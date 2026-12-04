@@ -21,12 +21,13 @@ const DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT: usize = 1024 * 1024 * 1024;
 const PARQUET_CREATED_BY: &str = "silk-chiffon";
 
 use parquet::{
+    arrow::{ArrowSchemaConverter, add_encoded_arrow_schema_to_metadata, parquet_to_arrow_schema},
     basic::Compression as CompressionCodec,
     file::{
         metadata::{KeyValue, SortingColumn},
         properties::{WriterProperties, WriterPropertiesBuilder},
     },
-    schema::types::ColumnPath,
+    schema::types::{ColumnPath, SchemaDescriptor},
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -34,7 +35,7 @@ use anyhow::{Result, anyhow};
 use apply_if::ApplyIf;
 use arrow::{
     array::RecordBatch,
-    datatypes::{DataType, SchemaRef},
+    datatypes::{DataType, Schema, SchemaRef},
 };
 use async_trait::async_trait;
 use silk_chiffon_storage::{ObjectUploadTask, PreparedOutputTarget};
@@ -378,19 +379,9 @@ impl Sink {
         writer_builder =
             Self::apply_sort_metadata(&options.output_ordering, writer_builder, schema)?;
 
-        if !options.metadata.is_empty() {
-            let key_values: Vec<KeyValue> = options
-                .metadata
-                .iter()
-                .map(|(k, v)| KeyValue {
-                    key: k.clone(),
-                    value: v.clone(),
-                })
-                .collect();
-            writer_builder = writer_builder.set_key_value_metadata(Some(key_values));
-        }
-
-        let props = writer_builder.build();
+        let props = writer_builder
+            .set_key_value_metadata(output_metadata(options))
+            .build();
 
         let (
             ingestion_queue_size,
@@ -771,8 +762,39 @@ struct OutputBinding {
     runtimes: Arc<OutputRuntimes>,
 }
 
+fn parquet_schema(schema: &Schema) -> parquet::errors::Result<SchemaDescriptor> {
+    ArrowSchemaConverter::new()
+        .with_coerce_types(true)
+        .convert(schema)
+}
+
+fn output_metadata(options: &OutputConfig) -> Option<Vec<KeyValue>> {
+    (!options.metadata.is_empty()).then(|| {
+        options
+            .metadata
+            .iter()
+            .map(|(key, value)| KeyValue {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect()
+    })
+}
+
 #[async_trait]
 impl SinkBinding for OutputBinding {
+    fn output_schema(&self, projected_schema: SchemaRef) -> Result<SchemaRef> {
+        let parquet_schema = parquet_schema(&projected_schema)?;
+        let mut props = WriterProperties::builder()
+            .set_key_value_metadata(output_metadata(&self.options))
+            .build();
+        if !self.options.skip_arrow_metadata {
+            add_encoded_arrow_schema_to_metadata(&projected_schema, &mut props);
+        }
+        let schema = parquet_to_arrow_schema(&parquet_schema, props.key_value_metadata())?;
+        Ok(Arc::new(schema))
+    }
+
     async fn open_sink(
         &self,
         target: PreparedOutputTarget,

@@ -55,6 +55,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arrow = { workspace = true, features = ["ipc_compression"] }
+arrow-schema = { version = "^60.2.0", features = ["serde"] }
 bytesize = "^2.7.0"
 camino = { version = "^1.2.6", features = ["serde1"] }
 clap.workspace = true

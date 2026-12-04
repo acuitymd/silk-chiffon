@@ -2,10 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::{Result, bail};
 use arrow::array::ArrayRef;
 use arrow::util::display::ArrayFormatter;
+use arrow_schema::{DataType, Schema};
 use serde::Serialize;
 use serde_json::Value;
+use tabled::{builder::Builder, settings::Style};
 
 use super::partition_runs::PartitionValues;
 
@@ -29,9 +32,23 @@ pub(in crate::commands::transform) struct PartitionFieldValue {
 }
 
 /// Deterministic inventory of outputs completed before success or failure.
+#[derive(Clone, Debug)]
+pub(in crate::commands::transform) struct FileOutputReport {
+    outputs: Vec<CompletedFileOutput>,
+    pub(super) schema: Option<ReportedSchema>,
+}
+
 #[derive(Clone, Debug, Serialize)]
-#[serde(transparent)]
-pub(in crate::commands::transform) struct FileOutputReport(Vec<CompletedFileOutput>);
+pub(super) struct ReportedSchema {
+    fields: Vec<ReportedField>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ReportedField {
+    name: String,
+    data_type: Value,
+    nullable: bool,
+}
 
 impl FileOutputReport {
     pub(in crate::commands::transform) fn new(mut outputs: Vec<CompletedFileOutput>) -> Self {
@@ -39,11 +56,170 @@ impl FileOutputReport {
             output.durable_locations.sort();
         }
         outputs.sort_by(|left, right| left.durable_locations[0].cmp(&right.durable_locations[0]));
-        Self(outputs)
+        Self {
+            outputs,
+            schema: None,
+        }
     }
 
     pub(in crate::commands::transform) fn outputs(&self) -> &[CompletedFileOutput] {
-        &self.0
+        &self.outputs
+    }
+
+    pub(in crate::commands::transform) fn to_json(
+        &self,
+        include_outputs: bool,
+        include_schema: bool,
+    ) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct WithSchema<'a> {
+            schema: Option<&'a ReportedSchema>,
+            outputs: &'a [CompletedFileOutput],
+        }
+
+        if include_schema {
+            if include_outputs {
+                serde_json::to_string_pretty(&WithSchema {
+                    schema: self.schema.as_ref(),
+                    outputs: &self.outputs,
+                })
+            } else {
+                serde_json::to_string_pretty(&self.schema)
+            }
+        } else {
+            serde_json::to_string_pretty(&self.outputs)
+        }
+    }
+
+    pub(in crate::commands::transform) fn schema_text(&self) -> String {
+        let Some(schema) = &self.schema else {
+            return "Schema unavailable".to_owned();
+        };
+        let mut builder = Builder::default();
+        builder.push_record(["Name", "Type", "Nullable"]);
+        for field in &schema.fields {
+            let data_type = match &field.data_type {
+                Value::String(name) => name.clone(),
+                data_type => data_type.to_string(),
+            };
+            builder.push_record([field.name.clone(), data_type, field.nullable.to_string()]);
+        }
+        builder.build().with(Style::rounded()).to_string()
+    }
+}
+
+impl ReportedSchema {
+    pub(super) fn from_arrow(schema: &Schema) -> Result<Self> {
+        validate_schema_depth(schema)?;
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let mut data_type = serde_json::to_value(field.data_type())?;
+                retain_reported_field_properties(&mut data_type);
+                Ok(ReportedField {
+                    name: field.name().clone(),
+                    data_type,
+                    nullable: field.is_nullable(),
+                })
+            })
+            .collect::<serde_json::Result<_>>()?;
+        Ok(Self { fields })
+    }
+}
+
+// The writer's schema conversion and Arrow's Serde implementation both recurse.
+const MAX_REPORTED_TYPE_DEPTH: usize = 32;
+
+pub(super) fn validate_schema_depth(schema: &Schema) -> Result<()> {
+    let mut pending: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| (field.data_type(), 0))
+        .collect();
+    while let Some((data_type, depth)) = pending.pop() {
+        if depth > MAX_REPORTED_TYPE_DEPTH {
+            bail!(
+                "output schema exceeds the listing limit of {MAX_REPORTED_TYPE_DEPTH} nested type levels"
+            );
+        }
+        let child_depth = depth + 1;
+        match data_type {
+            DataType::List(field)
+            | DataType::ListView(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::LargeList(field)
+            | DataType::LargeListView(field)
+            | DataType::Map(field, _) => pending.push((field.data_type(), child_depth)),
+            DataType::Struct(fields) => {
+                pending.extend(fields.iter().map(|field| (field.data_type(), child_depth)));
+            }
+            DataType::Union(fields, _) => {
+                pending.extend(
+                    fields
+                        .iter()
+                        .map(|(_, field)| (field.data_type(), child_depth)),
+                );
+            }
+            DataType::Dictionary(keys, values) => {
+                pending.push((keys.as_ref(), child_depth));
+                pending.push((values.as_ref(), child_depth));
+            }
+            DataType::RunEndEncoded(run_ends, values) => {
+                pending.push((run_ends.data_type(), child_depth));
+                pending.push((values.data_type(), child_depth));
+            }
+            DataType::Null
+            | DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Timestamp(_, _)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Duration(_)
+            | DataType::Interval(_)
+            | DataType::Binary
+            | DataType::FixedSizeBinary(_)
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _) => {}
+        }
+    }
+    Ok(())
+}
+
+// Arrow's type representation embeds serialized fields for nested types.
+fn retain_reported_field_properties(value: &mut Value) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if object.contains_key("data_type") {
+                    object
+                        .retain(|key, _| matches!(key.as_str(), "name" | "data_type" | "nullable"));
+                }
+                pending.extend(object.values_mut());
+            }
+            Value::Array(values) => pending.extend(values),
+            _ => {}
+        }
     }
 }
 
@@ -174,8 +350,87 @@ fn array_to_json_value(arr: &ArrayRef) -> Value {
 mod tests {
     use super::*;
     use arrow::array::{Int32Array, StringArray};
+    use arrow::datatypes::Field;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn reported_schema_keeps_nested_types_and_nullability() {
+        let metadata = HashMap::from([("tag".to_owned(), "example".to_owned())]);
+        let element = Field::new("item", DataType::Int32, true).with_metadata(metadata.clone());
+        let schema = Schema::new_with_metadata(
+            vec![Field::new(
+                "values",
+                DataType::List(Arc::new(element)),
+                false,
+            )],
+            metadata,
+        );
+        let mut report = FileOutputReport::new(Vec::new());
+        report.schema = Some(ReportedSchema::from_arrow(&schema).unwrap());
+
+        let json: Value = serde_json::from_str(&report.to_json(true, true).unwrap()).unwrap();
+        assert_eq!(
+            json["schema"],
+            serde_json::json!({"fields": [{
+                "name": "values",
+                "data_type": {"List": {"name": "item", "data_type": "Int32", "nullable": true}},
+                "nullable": false,
+            }]})
+        );
+        let text = report.schema_text();
+        assert!(text.contains(r#""name":"item""#) && text.contains(r#""nullable":true"#));
+        assert!(!text.contains("metadata"));
+    }
+
+    #[test]
+    fn schema_listing_rejects_excessive_type_depth_before_serialization() {
+        let nested = (0..MAX_REPORTED_TYPE_DEPTH)
+            .fold(DataType::Int32, |inner, _| DataType::new_list(inner, true));
+        let valid = Schema::new(vec![Field::new("values", nested.clone(), true)]);
+        ReportedSchema::from_arrow(&valid).unwrap();
+
+        let too_deep = DataType::new_list(nested, true);
+        let invalid = Schema::new(vec![Field::new("values", too_deep, true)]);
+        let error = ReportedSchema::from_arrow(&invalid).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("output schema exceeds the listing limit")
+        );
+    }
+
+    #[test]
+    fn nested_field_cleanup_fits_on_a_small_stack() {
+        let field = serde_json::json!({
+            "name": "item",
+            "data_type": "Int32",
+            "nullable": true,
+            "metadata": {"tag": "example"},
+        });
+        let depth = 2_048;
+        let nested = (0..depth).fold(field, |value, _| Value::Array(vec![value]));
+        let mut cleaned = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mut nested = nested;
+                retain_reported_field_properties(&mut nested);
+                nested
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for _ in 0..depth {
+            let Value::Array(mut children) = cleaned else {
+                panic!("the nested type must still be an array");
+            };
+            cleaned = children.pop().unwrap();
+        }
+        assert_eq!(
+            cleaned,
+            serde_json::json!({"name": "item", "data_type": "Int32", "nullable": true})
+        );
+    }
 
     #[test]
     fn partition_field_values_preserve_order() {

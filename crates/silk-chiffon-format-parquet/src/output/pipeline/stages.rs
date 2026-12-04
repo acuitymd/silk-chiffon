@@ -51,7 +51,6 @@ use arrow::compute::concat;
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
-use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowRowGroupWriterFactory, ArrowWriterOptions, compute_leaves,
@@ -133,9 +132,7 @@ pub(crate) fn create_arrow_writer(
     SchemaDescPtr,
     WriterPropertiesPtr,
 )> {
-    let parquet_schema = ArrowSchemaConverter::new()
-        .with_coerce_types(true)
-        .convert(schema.as_ref())?;
+    let parquet_schema = crate::output::parquet_schema(schema)?;
 
     let arrow_writer = ArrowWriter::try_new_with_options(
         file,
@@ -562,6 +559,7 @@ mod tests {
     };
 
     use futures::future::pending;
+    use parquet::arrow::ArrowSchemaConverter;
     use tokio::sync::{Barrier, oneshot};
     use tokio_util::sync::CancellationToken;
 

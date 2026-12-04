@@ -673,8 +673,9 @@ fn test_list_outputs_text() {
             output_template.to_str().unwrap(),
             "--by",
             "name",
-            "--list-outputs",
+            "--output-format",
             "text",
+            "--list-outputs",
         ])
         .output()
         .unwrap();
@@ -708,8 +709,9 @@ fn test_list_outputs_json() {
             output_template.to_str().unwrap(),
             "--by",
             "name",
-            "--list-outputs",
+            "--output-format",
             "json",
+            "--list-outputs",
         ])
         .output()
         .unwrap();
@@ -737,6 +739,201 @@ fn test_list_outputs_json() {
         assert_eq!(partition_values.len(), 1);
         assert_eq!(partition_values[0].get("field").unwrap(), "name");
     }
+}
+
+#[test]
+fn partitioned_schema_report_matches_the_written_parquet() {
+    use arrow::array::Date64Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::fs::File;
+
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_template = temp_dir.path().join("{{region}}.data");
+    let report_path = temp_dir.path().join("report.json");
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+            Field::new("note", DataType::Utf8, true),
+            Field::new("day", DataType::Date64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["east", "west"])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec![Some("present"), None])),
+            Arc::new(Date64Array::from(vec![0, 86_400_000])),
+        ],
+    )
+    .unwrap();
+    TestFile::write_arrow_batch(&input, &batch);
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to-many",
+            output_template.to_str().unwrap(),
+            "--by",
+            "region",
+            "--exclude-columns",
+            "region",
+            "--file-format",
+            "parquet",
+            "--output-format",
+            "json",
+            "--list-outputs",
+            "--list-schema",
+            "--list-outputs-file",
+            report_path.to_str().unwrap(),
+            "--output-hash",
+            "sha256",
+        ])
+        .assert()
+        .success();
+
+    let report: serde_json::Value =
+        serde_json::from_reader(File::open(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        report["schema"],
+        serde_json::json!({
+            "fields": [
+                {"name": "id", "data_type": "Int32", "nullable": false},
+                {"name": "note", "data_type": "Utf8", "nullable": true},
+                {"name": "day", "data_type": "Date32", "nullable": false},
+            ],
+        })
+    );
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("day", DataType::Date32, false),
+    ]);
+    let files = report["outputs"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    for (file, region) in files.iter().zip(["east", "west"]) {
+        assert_eq!(file["partition_fields"][0]["value"], region);
+        assert!(file["hashes"]["sha256"].is_string());
+        let parquet = File::open(temp_dir.path().join(format!("{region}.data"))).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(parquet).unwrap();
+        assert_eq!(reader.schema().as_ref(), &schema);
+    }
+}
+
+#[test]
+fn empty_partitioned_schema_report_still_has_the_projected_schema() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output_template = temp_dir.path().join("{{name}}.arrow");
+    TestFile::write_arrow_empty(&input, &TestBatch::simple_schema());
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to-many",
+            output_template.to_str().unwrap(),
+            "--by",
+            "name",
+            "--exclude-columns",
+            "name",
+            "--output-format",
+            "json",
+            "--list-schema",
+            "--list-outputs",
+        ])
+        .assert()
+        .success();
+
+    let report: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["outputs"], serde_json::json!([]));
+    assert_eq!(
+        report["schema"],
+        serde_json::json!({"fields": [{"name": "id", "data_type": "Int32", "nullable": false}]}),
+    );
+}
+
+#[test]
+fn schema_listing_works_without_the_file_list() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let batch = TestBatch::simple();
+    TestFile::write_arrow_batch(&input, &batch);
+
+    for mode in ["json", "text"] {
+        let path = temp_dir.path().join(format!("{mode}.arrow"));
+        let output = cargo::cargo_bin_cmd!("silk-chiffon")
+            .args([
+                "transform",
+                "--from",
+                input.to_str().unwrap(),
+                "--to",
+                path.to_str().unwrap(),
+                "--output-format",
+                mode,
+                "--list-schema",
+            ])
+            .assert()
+            .success();
+
+        let stdout = &output.get_output().stdout;
+        if mode == "json" {
+            let schema: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+            assert_eq!(
+                schema,
+                serde_json::json!({
+                    "fields": [
+                        {"name": "id", "data_type": "Int32", "nullable": false},
+                        {"name": "name", "data_type": "Utf8", "nullable": false},
+                    ],
+                })
+            );
+        } else {
+            let text = String::from_utf8_lossy(stdout);
+            assert!(text.contains("Nullable"));
+            assert!(text.contains("Int32"));
+            assert!(!text.contains("Rows Written"));
+        }
+        assert_eq!(count_rows(&TestFile::read_arrow(&path)), batch.num_rows());
+    }
+}
+
+#[test]
+fn failed_schema_conversion_replaces_the_previous_listing() {
+    use arrow::array::{ArrayRef, IntervalMonthDayNanoArray};
+    use std::fs;
+
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output = temp_dir.path().join("output.vortex");
+    let report = temp_dir.path().join("report.json");
+    let interval: ArrayRef = Arc::new(IntervalMonthDayNanoArray::new_null(1));
+    let batch = RecordBatch::try_from_iter([("duration", interval)]).unwrap();
+    TestFile::write_arrow_batch(&input, &batch);
+    fs::write(&report, r#"[{"rows_written":99}]"#).unwrap();
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to",
+            output.to_str().unwrap(),
+            "--output-format",
+            "json",
+            "--list-outputs",
+            "--list-schema",
+            "--list-outputs-file",
+            report.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Interval(MonthDayNano)"));
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report, serde_json::json!({"schema": null, "outputs": []}));
 }
 
 #[test]

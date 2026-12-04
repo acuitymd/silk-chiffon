@@ -58,7 +58,7 @@ Examples:
 
   Possible values: `arrow`, `parquet`, `vortex`
 
-- `--output-format <OUTPUT_FORMAT>` — Override file output format detection
+- `--file-format <FILE_FORMAT>` — Override file output format detection
 
   Possible values: `arrow`, `parquet`, `vortex`
 
@@ -186,7 +186,15 @@ Examples:
     Like nosort-multi but caps the number of simultaneously open partition writers. When the cap is hit, the least-recently-written partition is finalized. If that partition reappears, `file_number` advances and the complete template is rendered again. Requires a direct unconditional `{{ file_number }}` interpolation in `--to-many`. Best for high-cardinality partitions where sorting is too expensive. Per-writer concurrency is minimized (sequential encoding) since parallelism comes from having many partition writers active simultaneously
 
 - `--max-open-partitions <MAX_OPEN_PARTITIONS>` — Maximum number of partition output sinks to keep open simultaneously. When this limit is reached, the least-recently-written partition is finalized. Only used with --partition-strategy=nosort-evict. Defaults to 100
-- `-l`, `--list-outputs <LIST_OUTPUTS>` — List the output files after they are written, with --to or --to-many
+- `--output-format <OUTPUT_FORMAT>` — Select JSON or text for the requested listings.
+
+  Defaults to text on a terminal and JSON for redirected output or a listing file. Legacy file format names also work here. To select both the listing and file formats, use --file-format to choose the writer.
+
+  Possible values: `json`, `text`, `arrow`, `parquet`, `vortex`
+
+- `-l`, `--list-outputs <LIST_OUTPUTS>` — List the output files after they are written, with --to or --to-many.
+
+  Pass this flag on its own. Older commands may pass json or text directly.
 
   Possible values:
   - `text`:
@@ -194,7 +202,8 @@ Examples:
   - `json`:
     Structured JSON selected by the host CLI
 
-- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout.
+- `--list-schema` — List the schema shared by the output files
+- `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write the requested listings to a file instead of stdout.
 
   Refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The outputs stay, and the transform fails without a listing.
 - `--output-hash <OUTPUT_HASH>` — Add these digests of each output file to the output listing (comma-separated).
