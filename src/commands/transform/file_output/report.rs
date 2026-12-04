@@ -7,6 +7,7 @@ use arrow::util::display::ArrayFormatter;
 use arrow_schema::{Schema, SchemaRef};
 use serde::Serialize;
 use serde_json::Value;
+use tabled::{builder::Builder, settings::Style};
 
 use super::partition_runs::PartitionValues;
 
@@ -36,6 +37,18 @@ pub(in crate::commands::transform) struct FileOutputReport {
     pub(super) schema: Option<SchemaRef>,
 }
 
+#[derive(Serialize)]
+struct ReportedSchema<'a> {
+    fields: Vec<ReportedField<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReportedField<'a> {
+    name: &'a str,
+    data_type: Value,
+    nullable: bool,
+}
+
 impl FileOutputReport {
     pub(in crate::commands::transform) fn new(mut outputs: Vec<CompletedFileOutput>) -> Self {
         for output in &mut outputs {
@@ -54,22 +67,81 @@ impl FileOutputReport {
 
     pub(in crate::commands::transform) fn to_json(
         &self,
+        include_outputs: bool,
         include_schema: bool,
     ) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct WithSchema<'a> {
-            schema: Option<&'a Schema>,
+            schema: Option<ReportedSchema<'a>>,
             outputs: &'a [CompletedFileOutput],
         }
 
         if include_schema {
-            serde_json::to_string_pretty(&WithSchema {
-                schema: self.schema.as_deref(),
-                outputs: &self.outputs,
-            })
+            let schema = self.schema.as_deref().map(reported_schema).transpose()?;
+            if include_outputs {
+                serde_json::to_string_pretty(&WithSchema {
+                    schema,
+                    outputs: &self.outputs,
+                })
+            } else {
+                serde_json::to_string_pretty(&schema)
+            }
         } else {
             serde_json::to_string_pretty(&self.outputs)
         }
+    }
+
+    pub(in crate::commands::transform) fn schema_text(&self) -> serde_json::Result<String> {
+        let Some(schema) = self.schema.as_deref() else {
+            return Ok("Schema unavailable".to_owned());
+        };
+        let mut builder = Builder::default();
+        builder.push_record(["Name", "Type", "Nullable"]);
+        for field in reported_schema(schema)?.fields {
+            let data_type = match field.data_type {
+                Value::String(name) => name,
+                data_type => data_type.to_string(),
+            };
+            builder.push_record([field.name.to_owned(), data_type, field.nullable.to_string()]);
+        }
+        Ok(builder.build().with(Style::rounded()).to_string())
+    }
+}
+
+fn reported_schema(schema: &Schema) -> serde_json::Result<ReportedSchema<'_>> {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let mut data_type = serde_json::to_value(field.data_type())?;
+            retain_reported_field_properties(&mut data_type);
+            Ok(ReportedField {
+                name: field.name(),
+                data_type,
+                nullable: field.is_nullable(),
+            })
+        })
+        .collect::<serde_json::Result<_>>()?;
+    Ok(ReportedSchema { fields })
+}
+
+// Arrow's type representation embeds serialized fields for nested types.
+fn retain_reported_field_properties(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key("data_type") {
+                object.retain(|key, _| matches!(key.as_str(), "name" | "data_type" | "nullable"));
+            }
+            for value in object.values_mut() {
+                retain_reported_field_properties(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                retain_reported_field_properties(value);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -200,8 +272,38 @@ fn array_to_json_value(arr: &ArrayRef) -> Value {
 mod tests {
     use super::*;
     use arrow::array::{Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn reported_schema_keeps_nested_types_and_nullability() {
+        let metadata = HashMap::from([("tag".to_owned(), "example".to_owned())]);
+        let element = Field::new("item", DataType::Int32, true).with_metadata(metadata.clone());
+        let schema = Schema::new_with_metadata(
+            vec![Field::new(
+                "values",
+                DataType::List(Arc::new(element)),
+                false,
+            )],
+            metadata,
+        );
+        let mut report = FileOutputReport::new(Vec::new());
+        report.schema = Some(Arc::new(schema));
+
+        let json: Value = serde_json::from_str(&report.to_json(true, true).unwrap()).unwrap();
+        assert_eq!(
+            json["schema"],
+            serde_json::json!({"fields": [{
+                "name": "values",
+                "data_type": {"List": {"name": "item", "data_type": "Int32", "nullable": true}},
+                "nullable": false,
+            }]})
+        );
+        let text = report.schema_text().unwrap();
+        assert!(text.contains(r#""name":"item""#) && text.contains(r#""nullable":true"#));
+        assert!(!text.contains("metadata"));
+    }
 
     #[test]
     fn partition_field_values_preserve_order() {

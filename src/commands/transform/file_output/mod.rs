@@ -210,7 +210,7 @@ impl<'a> FileOutputBinder<'a> {
             .ok_or_else(|| {
                 anyhow!(
                     "Could not detect format from path {target:?}. Use \
-                     --output-format to specify explicitly."
+                     --file-format to specify explicitly."
                 )
             })
     }

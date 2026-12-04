@@ -501,12 +501,25 @@ impl ApplicationDefinition {
             .filter(|format| format.has_sink())
             .map(|format| PossibleValue::new(format.name()).aliases(format.aliases()))
             .collect::<Vec<_>>();
+        let report_formats = ["json", "text"]
+            .into_iter()
+            .map(PossibleValue::new)
+            .chain(
+                output_formats
+                    .iter()
+                    .filter(|value| !matches!(value.get_name(), "json" | "text"))
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
         let command = command.mut_args(|argument| match argument.get_id().as_str() {
             "input_format" => {
                 argument.value_parser(PossibleValuesParser::new(input_formats.clone()))
             }
-            "output_format" => {
+            "file_format" => {
                 argument.value_parser(PossibleValuesParser::new(output_formats.clone()))
+            }
+            "output_format" => {
+                argument.value_parser(PossibleValuesParser::new(report_formats.clone()))
             }
             _ => argument,
         });

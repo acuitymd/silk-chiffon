@@ -1,6 +1,8 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
-use crate::{PartitionStrategy, SortSpec, TransformCommand, default_thread_budget};
+use crate::{
+    PartitionStrategy, PresentationPreference, SortSpec, TransformCommand, default_thread_budget,
+};
 use anyhow::{Result, anyhow};
 use camino::Utf8Path;
 use datafusion::{
@@ -52,8 +54,8 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         max_open_partitions,
         exclude_columns,
         list_outputs,
+        list_schema,
         list_outputs_file,
-        output_schema,
         output_hash,
         create_dirs,
         overwrite,
@@ -67,6 +69,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         preserve_input_order,
         target_partitions,
         input_format,
+        file_format,
         allow_unmatched_patterns,
         output_format,
         thread_budget,
@@ -83,9 +86,29 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         output_schemes,
     } = args;
 
-    if output_schema && !matches!(list_outputs, Some(PresentationMode::Json)) {
-        anyhow::bail!("--output-schema requires --list-outputs json");
+    let (presentation, legacy_file_format) = match output_format.as_deref() {
+        Some("json") => (Some(PresentationMode::Json), None),
+        Some("text") => (Some(PresentationMode::Text), None),
+        format => (None, format),
+    };
+    if file_format.is_some() && legacy_file_format.is_some() {
+        anyhow::bail!("use --file-format for the writer and --output-format for the listings");
     }
+    let file_format_override = file_format.as_deref().or(legacy_file_format);
+    let legacy_presentation = list_outputs.flatten();
+    if let Some((format, legacy)) = presentation.zip(legacy_presentation)
+        && format != legacy
+    {
+        anyhow::bail!("--output-format and --list-outputs specify different listing formats");
+    }
+    let presentation = presentation.or(legacy_presentation).unwrap_or_else(|| {
+        if list_outputs_file.is_some() {
+            PresentationMode::Json
+        } else {
+            PresentationPreference::default().resolve()
+        }
+    });
+    let list_outputs = list_outputs.is_some();
 
     let usable_cpus = thread_budget
         .map(|spec| spec.resolve())
@@ -195,8 +218,6 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
     let mut input = union_input_providers_by_name(&session, providers)?;
     let inputs_opened = Instant::now();
 
-    let list_outputs_mode = list_outputs;
-
     // The overall sort order is determined by the following:
     //
     //   1. The sort order specified by the partition columns
@@ -286,11 +307,17 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
     {
         match output_schemes.owner(scheme) {
             Some(crate::registration::OutputSchemeOwner::ServiceOutput(index)) => {
-                if output_format.is_some() {
+                if file_format.is_some() {
+                    anyhow::bail!("--file-format applies only to file outputs");
+                }
+                if legacy_file_format.is_some() {
                     anyhow::bail!("--output-format applies only to file outputs");
                 }
-                if list_outputs.is_some() {
+                if list_outputs {
                     anyhow::bail!("--list-outputs applies only to file outputs");
+                }
+                if list_schema {
+                    anyhow::bail!("--list-schema applies only to file outputs");
                 }
                 let projection = if exclude_columns.is_empty() {
                     None
@@ -373,33 +400,36 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         },
         _ => unreachable!("Clap requires exactly one output mode"),
     };
-    let output = FileOutputBinder::new(&storage, &formats, output_format.as_deref())
+    let output = FileOutputBinder::new(&storage, &formats, file_format_override)
         .bind(target, &sink_context, &prepared.output_schema())
         .await?;
 
+    let print_report = |report: &FileOutputReport| {
+        if list_outputs || list_schema {
+            print_file_report(
+                report,
+                presentation,
+                list_outputs_file.as_deref(),
+                list_outputs,
+                list_schema,
+            )?;
+        }
+        Ok(())
+    };
     let report = match output
-        .write(begin_execution(prepared, max_spill_size)?, output_schema)
+        .write(begin_execution(prepared, max_spill_size)?, list_schema)
         .await
     {
         Ok(report) => report,
         Err(failure) => {
-            if let Some(mode) = list_outputs_mode
-                && let Err(reporting) = print_output_files(
-                    failure.report(),
-                    mode,
-                    list_outputs_file.as_deref(),
-                    output_schema,
-                )
-            {
+            if let Err(reporting) = print_report(failure.report()) {
                 return Err(with_cleanup_error(failure.into(), reporting));
             }
             return Err(failure.into());
         }
     };
 
-    if let Some(mode) = list_outputs_mode {
-        print_output_files(&report, mode, list_outputs_file.as_deref(), output_schema)?;
-    }
+    print_report(&report)?;
     if let Some(analysis) = analysis {
         analysis.print();
     }
@@ -495,80 +525,25 @@ impl ExecutionAnalysis {
     }
 }
 
-fn print_output_files(
+fn print_file_report(
     report: &FileOutputReport,
     mode: PresentationMode,
     output_path: Option<&Utf8Path>,
+    include_outputs: bool,
     include_schema: bool,
 ) -> Result<()> {
     let output = match mode {
-        // an empty file, so a listing file from an earlier run doesn't survive
-        PresentationMode::Text if report.outputs().is_empty() => String::new(),
         PresentationMode::Text => {
-            let mut builder = Builder::default();
-
-            let mut header: Vec<String> = report
-                .outputs()
-                .first()
-                .map(|output| {
-                    output
-                        .partition_fields
-                        .iter()
-                        .map(|value| to_title_case(&value.field))
-                        .collect()
-                })
-                .unwrap_or_default();
-            header.push("Durable Locations".to_string());
-            header.push("Rows Written".to_string());
-            header.push("Bytes Written".to_string());
-            let hash_names: Vec<&str> = report
-                .outputs()
-                .first()
-                .map(|output| output.hashes.keys().copied().collect())
-                .unwrap_or_default();
-            header.extend(hash_names.iter().map(|name| name.to_uppercase()));
-
-            if output_path.is_none() {
-                let colored_header: Vec<String> =
-                    header.iter().map(|h| h.bold().to_string()).collect();
-                builder.push_record(colored_header);
-            } else {
-                builder.push_record(header);
+            let mut sections = Vec::new();
+            if include_schema {
+                sections.push(report.schema_text()?);
             }
-
-            for completed in report.outputs() {
-                let mut row: Vec<String> = completed
-                    .partition_fields
-                    .iter()
-                    .map(|value| {
-                        let value = format_json_value(&value.value);
-                        if output_path.is_none() {
-                            value.green().to_string()
-                        } else {
-                            value
-                        }
-                    })
-                    .collect();
-                row.push(completed.durable_locations.join(", "));
-                for count in [completed.rows_written, completed.bytes_written] {
-                    let count = count.to_string();
-                    if output_path.is_none() {
-                        row.push(count.cyan().to_string());
-                    } else {
-                        row.push(count);
-                    }
-                }
-                row.extend(
-                    hash_names
-                        .iter()
-                        .map(|name| completed.hashes.get(name).cloned().unwrap_or_default()),
-                );
-                builder.push_record(row);
+            if include_outputs && !report.outputs().is_empty() {
+                sections.push(render_output_table(report, output_path.is_none()));
             }
-
-            builder.build().with(Style::rounded()).to_string()
+            sections.join("\n\n")
         }
-        PresentationMode::Json => report.to_json(include_schema)?,
+        PresentationMode::Json => report.to_json(include_outputs, include_schema)?,
     };
 
     if let Some(path) = output_path {
@@ -579,6 +554,70 @@ fn print_output_files(
     }
 
     Ok(())
+}
+
+fn render_output_table(report: &FileOutputReport, color: bool) -> String {
+    let mut builder = Builder::default();
+
+    let mut header: Vec<String> = report
+        .outputs()
+        .first()
+        .map(|output| {
+            output
+                .partition_fields
+                .iter()
+                .map(|value| to_title_case(&value.field))
+                .collect()
+        })
+        .unwrap_or_default();
+    header.push("Durable Locations".to_string());
+    header.push("Rows Written".to_string());
+    header.push("Bytes Written".to_string());
+    let hash_names: Vec<&str> = report
+        .outputs()
+        .first()
+        .map(|output| output.hashes.keys().copied().collect())
+        .unwrap_or_default();
+    header.extend(hash_names.iter().map(|name| name.to_uppercase()));
+
+    if color {
+        let colored_header: Vec<String> = header.iter().map(|h| h.bold().to_string()).collect();
+        builder.push_record(colored_header);
+    } else {
+        builder.push_record(header);
+    }
+
+    for completed in report.outputs() {
+        let mut row: Vec<String> = completed
+            .partition_fields
+            .iter()
+            .map(|value| {
+                let value = format_json_value(&value.value);
+                if color {
+                    value.green().to_string()
+                } else {
+                    value
+                }
+            })
+            .collect();
+        row.push(completed.durable_locations.join(", "));
+        for count in [completed.rows_written, completed.bytes_written] {
+            let count = count.to_string();
+            if color {
+                row.push(count.cyan().to_string());
+            } else {
+                row.push(count);
+            }
+        }
+        row.extend(
+            hash_names
+                .iter()
+                .map(|name| completed.hashes.get(name).cloned().unwrap_or_default()),
+        );
+        builder.push_record(row);
+    }
+
+    builder.build().with(Style::rounded()).to_string()
 }
 
 /// Refuses a listing file that resolves to an output this transform wrote, since

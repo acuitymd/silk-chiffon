@@ -30,7 +30,7 @@ silk-chiffon transform --from data.arrow --to data.parquet \
   --parquet-compression zstd --sort-by amount:desc
 ```
 
-silk-chiffon reads the format from each file's extension (`.arrow`, `.parquet`, `.vortex`), so one command reads Arrow and writes Parquet without being told which is which. (Pass `--input-format` or `--output-format` when the extension can't say.) Then look at what you wrote:
+silk-chiffon reads the format from each file's extension (`.arrow`, `.parquet`, `.vortex`), so one command reads Arrow and writes Parquet without being told which is which. (Pass `--input-format` or `--file-format` when the extension can't say.) Then look at what you wrote:
 
 ```bash
 silk-chiffon inspect parquet data.parquet
@@ -187,20 +187,24 @@ Object uploads use a 10 MiB adaptive single-put threshold and multipart part siz
 
 Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of them, so Cloud Storage rejects a request whose bytes don't match it.
 
-### List the files written
+### List the files and schema written
 
-`--list-outputs json` or `--list-outputs text` lists each file that `--to` or `--to-many` wrote: its location, row count, and size in bytes (`bytes_written` in JSON), plus its partition values for `--to-many`. `--output-hash` adds digests of each file under `hashes`, and takes any of `md5`, `crc32c`, `sha1`, and `sha256`. The digests are computed from the bytes as they are written, so nothing has to read the files back:
+`--list-outputs` lists completed files with their location, row count, size in bytes (`bytes_written` in JSON), and partition values. `--list-schema` lists the schema shared by the written files, including an empty split. Use either flag on its own or combine them. Choose the report format with `--output-format json` or `--output-format text`. By default, Silk Chiffon prints text to a terminal and uses JSON for redirected output or a listing file.
 
 ```bash
 silk-chiffon transform --from events.arrow --to events.parquet \
-  --list-outputs json --output-hash md5,crc32c
+  --list-outputs --list-schema --output-format json --output-hash md5,crc32c
 ```
 
-With `--to` or `--to-many`, the JSON is an array of files. For `--to` it holds the one file, whose `partition_fields` is empty. When writing fails, the listing still names the files completed before the failure, which for `--to` is none.
+In JSON, `--list-outputs` alone returns a file array. `--list-schema` alone returns a schema object with a `fields` array. Together they return an object with `schema` and `outputs`. Each field reports its `name`, Arrow `data_type`, and `nullable` boolean, including fields nested inside a type. Silk Chiffon derives the schema in memory after column exclusion and any format-specific type conversions.
 
-Add `--output-schema` to `--list-outputs json` to get an object with `schema` and `outputs`. The `schema.fields` array includes each field's `name`, Arrow `data_type`, and `nullable` boolean. It describes the schema after column exclusion and any format-specific type conversions. Silk Chiffon reports it once, even for an empty split, using the writer configuration in memory. `outputs` contains the same file entries as the regular listing. If the writer cannot derive a schema, the listing reports `"schema": null` and an empty `outputs` array.
+If writing fails, the file listing names the files that completed before the failure. If the writer cannot derive a schema, the JSON schema value is `null` and the file list is empty.
 
-`--list-outputs-file` writes the listing to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
+`--list-outputs-file` writes the requested listings to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
+
+The older `--list-outputs json` and `--list-outputs text` spellings still work. File format names such as `--output-format parquet` still select a writer. Use `--file-format parquet` when you also want to pass a report format.
+
+`--output-hash` adds digests under `hashes` for each listed file and takes any of `md5`, `crc32c`, `sha1`, and `sha256`. Silk Chiffon computes the digests as it writes the files.
 
 Digests are lowercase hex. Google Cloud Storage reports MD5 and CRC-32C in base64, and keeps no MD5 for an object uploaded in parts, which is any object of at least `--object-store-upload-part-size`. To compare such an object with Cloud Storage's own metadata, use `crc32c`.
 
@@ -243,7 +247,7 @@ silk-chiffon transform \
   --query "SELECT * FROM data WHERE amount > 0" \
   --sort-by date:desc \
   --parquet-compression zstd \
-  --list-outputs text
+  --list-outputs --output-format text
 ```
 
 A large sort spills to disk instead of holding everything in the memory budget, so this works on inputs bigger than memory. `--memory-budget` and `--spill-path` control it, and `--max-spill-size` caps the disk space spill files may use (100 GiB by default). The [full reference](docs/CLI.md) has the details.

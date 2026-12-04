@@ -4,7 +4,7 @@ mod system_memory;
 
 use anyhow::{Result, anyhow};
 use camino::Utf8PathBuf;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use silk_chiffon_core::{
     NullPlacement, PresentationMode, QueryDialect, SortColumn, SortDirection, SortEngine,
@@ -598,6 +598,7 @@ impl fmt::Display for SortSpec {
 }
 
 #[derive(Args, Clone, Debug)]
+#[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema"]).multiple(true)))]
 struct TransformArgs {
     /// Exact input reference. May be specified multiple times.
     #[arg(
@@ -625,7 +626,7 @@ struct TransformArgs {
 
     /// Override file output format detection.
     #[arg(long, help_heading = "Input/Output")]
-    pub output_format: Option<String>,
+    pub file_format: Option<String>,
 
     /// Exact file or service output target.
     #[arg(
@@ -887,23 +888,30 @@ struct TransformArgs {
     #[arg(long, requires = "by", help_heading = "Partitioning")]
     pub max_open_partitions: Option<usize>,
 
-    /// List the output files after they are written, with --to or --to-many.
-    #[arg(long, short = 'l', value_enum, help_heading = "Output Behavior")]
-    pub list_outputs: Option<PresentationMode>,
+    /// Select JSON or text for the requested listings.
+    ///
+    /// Defaults to text on a terminal and JSON for redirected output or a listing file.
+    /// Legacy file format names also work here. To select both the listing and
+    /// file formats, use --file-format to choose the writer.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub output_format: Option<String>,
 
-    /// Write output file listing to a file instead of stdout.
+    /// List the output files after they are written, with --to or --to-many.
+    ///
+    /// Pass this flag on its own. Older commands may pass json or text directly.
+    #[arg(long, short = 'l', num_args = 0..=1, value_enum, help_heading = "Output Behavior")]
+    pub list_outputs: Option<Option<PresentationMode>>,
+
+    /// List the schema shared by the output files.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub list_schema: bool,
+
+    /// Write the requested listings to a file instead of stdout.
     ///
     /// Refuses a path that resolves to a file the transform wrote, after following
     /// symlinks and `..`. The outputs stay, and the transform fails without a listing.
-    #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
+    #[arg(long, requires = "listing", help_heading = "Output Behavior")]
     pub list_outputs_file: Option<Utf8PathBuf>,
-
-    /// Include the output schema once in the JSON file listing.
-    ///
-    /// Requires --list-outputs json. The listing becomes an object with
-    /// schema (the Arrow schema) and outputs (the file array).
-    #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
-    pub output_schema: bool,
 
     /// Add these digests of each output file to the output listing (comma-separated).
     ///
@@ -931,6 +939,7 @@ pub struct TransformCommand {
     inputs: InputOperands,
     allow_unmatched_patterns: bool,
     input_format: Option<String>,
+    file_format: Option<String>,
     output_format: Option<String>,
     to: Option<String>,
     to_many: Option<String>,
@@ -953,9 +962,9 @@ pub struct TransformCommand {
     by: Option<String>,
     partition_strategy: PartitionStrategy,
     max_open_partitions: Option<usize>,
-    list_outputs: Option<PresentationMode>,
+    list_outputs: Option<Option<PresentationMode>>,
+    list_schema: bool,
     list_outputs_file: Option<Utf8PathBuf>,
-    output_schema: bool,
     output_hash: silk_chiffon_storage::HashAlgorithms,
     create_dirs: bool,
     overwrite: bool,
@@ -987,6 +996,7 @@ impl TransformCommand {
             from_pattern,
             allow_unmatched_patterns,
             input_format,
+            file_format,
             output_format,
             to,
             to_many,
@@ -1010,8 +1020,8 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_schema,
             list_outputs_file,
-            output_schema,
             output_hash,
             create_dirs,
             overwrite,
@@ -1026,6 +1036,7 @@ impl TransformCommand {
             inputs,
             allow_unmatched_patterns,
             input_format,
+            file_format,
             output_format,
             to,
             to_many,
@@ -1049,8 +1060,8 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_schema,
             list_outputs_file,
-            output_schema,
             output_hash: output_hash.into_iter().collect(),
             create_dirs,
             overwrite,
