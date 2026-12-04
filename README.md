@@ -198,7 +198,7 @@ silk-chiffon transform --from events.arrow --to events.parquet \
 
 With `--to` or `--to-many`, the JSON is an array of files. For `--to` it holds the one file, whose `partition_fields` is empty. When writing fails, the listing still names the files completed before the failure, which for `--to` is none.
 
-Add `--output-schema` to `--list-outputs json` to get an object with `schema` and `outputs`. The `schema.fields` array includes each field's `name`, Arrow `data_type`, and `nullable` boolean. It describes the schema after column exclusion and any format-specific type conversions. Silk Chiffon reports it once, even for an empty split, using the writer configuration in memory. `outputs` contains the same file entries as the regular listing.
+Add `--output-schema` to `--list-outputs json` to get an object with `schema` and `outputs`. The `schema.fields` array includes each field's `name`, Arrow `data_type`, and `nullable` boolean. It describes the schema after column exclusion and any format-specific type conversions. Silk Chiffon reports it once, even for an empty split, using the writer configuration in memory. `outputs` contains the same file entries as the regular listing. If the writer cannot derive a schema, the listing reports `"schema": null` and an empty `outputs` array.
 
 `--list-outputs-file` writes the listing to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
 

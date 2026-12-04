@@ -842,6 +842,41 @@ fn empty_partitioned_schema_report_still_has_the_projected_schema() {
 }
 
 #[test]
+fn failed_schema_conversion_replaces_the_previous_listing() {
+    use arrow::array::{ArrayRef, IntervalMonthDayNanoArray};
+    use std::fs;
+
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.arrow");
+    let output = temp_dir.path().join("output.vortex");
+    let report = temp_dir.path().join("report.json");
+    let interval: ArrayRef = Arc::new(IntervalMonthDayNanoArray::new_null(1));
+    let batch = RecordBatch::try_from_iter([("duration", interval)]).unwrap();
+    TestFile::write_arrow_batch(&input, &batch);
+    fs::write(&report, r#"[{"rows_written":99}]"#).unwrap();
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .args([
+            "transform",
+            "--from",
+            input.to_str().unwrap(),
+            "--to",
+            output.to_str().unwrap(),
+            "--list-outputs",
+            "json",
+            "--list-outputs-file",
+            report.to_str().unwrap(),
+            "--output-schema",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Interval(MonthDayNano)"));
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report, serde_json::json!({"schema": null, "outputs": []}));
+}
+
+#[test]
 fn test_list_outputs_json_reports_each_files_size_and_digests() {
     use md5::{Digest, Md5};
 

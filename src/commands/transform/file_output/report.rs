@@ -52,23 +52,23 @@ impl FileOutputReport {
         &self.outputs
     }
 
-    pub(in crate::commands::transform) fn has_schema(&self) -> bool {
-        self.schema.is_some()
-    }
-
-    pub(in crate::commands::transform) fn to_json(&self) -> serde_json::Result<String> {
+    pub(in crate::commands::transform) fn to_json(
+        &self,
+        include_schema: bool,
+    ) -> serde_json::Result<String> {
         #[derive(Serialize)]
         struct WithSchema<'a> {
-            schema: &'a Schema,
+            schema: Option<&'a Schema>,
             outputs: &'a [CompletedFileOutput],
         }
 
-        match self.schema.as_deref() {
-            Some(schema) => serde_json::to_string_pretty(&WithSchema {
-                schema,
+        if include_schema {
+            serde_json::to_string_pretty(&WithSchema {
+                schema: self.schema.as_deref(),
                 outputs: &self.outputs,
-            }),
-            None => serde_json::to_string_pretty(&self.outputs),
+            })
+        } else {
+            serde_json::to_string_pretty(&self.outputs)
         }
     }
 }

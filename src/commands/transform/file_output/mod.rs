@@ -1223,7 +1223,7 @@ mod tests {
             "{message}"
         );
         // `c` was already written when `b` failed, so it is completed and reported
-        assert!(failure.report().has_schema());
+        assert!(failure.report().schema.is_some());
         let reported: Vec<&str> = failure
             .report()
             .outputs()

@@ -384,9 +384,12 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         Ok(report) => report,
         Err(failure) => {
             if let Some(mode) = list_outputs_mode
-                && (!output_schema || failure.report().has_schema())
-                && let Err(reporting) =
-                    print_output_files(failure.report(), mode, list_outputs_file.as_deref())
+                && let Err(reporting) = print_output_files(
+                    failure.report(),
+                    mode,
+                    list_outputs_file.as_deref(),
+                    output_schema,
+                )
             {
                 return Err(with_cleanup_error(failure.into(), reporting));
             }
@@ -395,7 +398,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
     };
 
     if let Some(mode) = list_outputs_mode {
-        print_output_files(&report, mode, list_outputs_file.as_deref())?;
+        print_output_files(&report, mode, list_outputs_file.as_deref(), output_schema)?;
     }
     if let Some(analysis) = analysis {
         analysis.print();
@@ -496,6 +499,7 @@ fn print_output_files(
     report: &FileOutputReport,
     mode: PresentationMode,
     output_path: Option<&Utf8Path>,
+    include_schema: bool,
 ) -> Result<()> {
     let output = match mode {
         // an empty file, so a listing file from an earlier run doesn't survive
@@ -564,7 +568,7 @@ fn print_output_files(
 
             builder.build().with(Style::rounded()).to_string()
         }
-        PresentationMode::Json => report.to_json()?,
+        PresentationMode::Json => report.to_json(include_schema)?,
     };
 
     if let Some(path) = output_path {
