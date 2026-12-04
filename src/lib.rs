@@ -898,6 +898,13 @@ struct TransformArgs {
     #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
     pub list_outputs_file: Option<Utf8PathBuf>,
 
+    /// Include the output schema once in the JSON file listing.
+    ///
+    /// Requires --list-outputs json. The listing becomes an object with
+    /// schema (the Arrow schema) and outputs (the file array).
+    #[arg(long, requires = "list_outputs", help_heading = "Output Behavior")]
+    pub output_schema: bool,
+
     /// Add these digests of each output file to the output listing (comma-separated).
     ///
     /// Each digest is computed from the bytes as they are written, so nothing is read back.
@@ -948,6 +955,7 @@ pub struct TransformCommand {
     max_open_partitions: Option<usize>,
     list_outputs: Option<PresentationMode>,
     list_outputs_file: Option<Utf8PathBuf>,
+    output_schema: bool,
     output_hash: silk_chiffon_storage::HashAlgorithms,
     create_dirs: bool,
     overwrite: bool,
@@ -1003,6 +1011,7 @@ impl TransformCommand {
             max_open_partitions,
             list_outputs,
             list_outputs_file,
+            output_schema,
             output_hash,
             create_dirs,
             overwrite,
@@ -1041,6 +1050,7 @@ impl TransformCommand {
             max_open_partitions,
             list_outputs,
             list_outputs_file,
+            output_schema,
             output_hash: output_hash.into_iter().collect(),
             create_dirs,
             overwrite,

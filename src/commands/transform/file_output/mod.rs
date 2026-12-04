@@ -235,27 +235,72 @@ impl BoundFileOutput {
     pub(super) async fn write(
         self,
         stream: SendableRecordBatchStream,
+        include_schema: bool,
     ) -> std::result::Result<FileOutputReport, FileOutputFailure> {
-        match self {
+        let schema;
+        let mut result = match self {
             Self::Exact {
                 reference,
                 target,
                 sink_binding,
                 exclude_columns,
-            } => write_exact(reference, target, sink_binding, stream, exclude_columns).await,
+            } => {
+                let stream = match projection_indices_excluding(&stream.schema(), &exclude_columns)
+                {
+                    Some(indices) => project_stream(stream, indices)
+                        .map_err(|error| FileOutputFailure::before_writes(error.into()))?,
+                    None => stream,
+                };
+                schema = include_schema
+                    .then(|| sink_binding.output_schema(stream.schema()))
+                    .transpose()
+                    .map_err(FileOutputFailure::before_writes)?;
+                write_exact(reference, target, sink_binding, stream).await
+            }
             Self::Partitioned {
                 writer,
                 strategy,
                 max_open,
                 finishing_limit,
-            } => match strategy {
-                PartitionStrategy::SortSingle => {
-                    writer.write_sort_single(stream, finishing_limit).await
+            } => {
+                let projection = PartitionProjection::new(
+                    &stream.schema(),
+                    &writer.partition_fields,
+                    &writer.exclude_columns,
+                )
+                .map_err(FileOutputFailure::before_writes)?;
+                schema = include_schema
+                    .then(|| {
+                        writer
+                            .sink_binding
+                            .output_schema(Arc::clone(&projection.projected_schema))
+                    })
+                    .transpose()
+                    .map_err(FileOutputFailure::before_writes)?;
+                match strategy {
+                    PartitionStrategy::SortSingle => {
+                        writer
+                            .write_sort_single(stream, projection, finishing_limit)
+                            .await
+                    }
+                    PartitionStrategy::NosortMulti => {
+                        writer.write_nosort_multi(stream, projection).await
+                    }
+                    PartitionStrategy::NosortEvict => {
+                        writer
+                            .write_nosort_evict(stream, projection, max_open)
+                            .await
+                    }
                 }
-                PartitionStrategy::NosortMulti => writer.write_nosort_multi(stream).await,
-                PartitionStrategy::NosortEvict => writer.write_nosort_evict(stream, max_open).await,
-            },
-        }
+            }
+        };
+
+        let report = match &mut result {
+            Ok(report) => report,
+            Err(failure) => &mut failure.report,
+        };
+        report.schema = schema;
+        result
     }
 }
 
@@ -265,6 +310,10 @@ pub(super) struct FileOutputFailure {
 }
 
 impl FileOutputFailure {
+    fn before_writes(primary: anyhow::Error) -> Self {
+        Self::new(primary, Vec::new(), Vec::new())
+    }
+
     fn new(
         primary: anyhow::Error,
         completed: Vec<CompletedFileOutput>,
@@ -318,18 +367,12 @@ async fn write_exact(
     target: PreparedOutputTarget,
     sink_binding: Arc<dyn SinkBinding>,
     stream: SendableRecordBatchStream,
-    exclude_columns: Vec<String>,
 ) -> std::result::Result<FileOutputReport, FileOutputFailure> {
-    let stream = match projection_indices_excluding(&stream.schema(), &exclude_columns) {
-        Some(indices) => project_stream(stream, indices)
-            .map_err(|error| FileOutputFailure::new(error.into(), Vec::new(), Vec::new()))?,
-        None => stream,
-    };
     let mut sink = sink_binding
         .open_sink(target, Arc::clone(&stream.schema()))
         .await
         .with_context(|| format!("while opening exact file output {reference:?}"))
-        .map_err(|error| FileOutputFailure::new(error, Vec::new(), Vec::new()))?;
+        .map_err(FileOutputFailure::before_writes)?;
     if let Err(primary) = sink
         .write_stream(stream)
         .await
@@ -377,14 +420,9 @@ impl PartitionedOutputWriter {
     async fn write_sort_single(
         &self,
         stream: SendableRecordBatchStream,
+        context: PartitionProjection,
         finishing_limit: usize,
     ) -> std::result::Result<FileOutputReport, FileOutputFailure> {
-        let context = PartitionProjection::new(
-            &stream.schema(),
-            &self.partition_fields,
-            &self.exclude_columns,
-        )
-        .map_err(|error| FileOutputFailure::new(error, Vec::new(), Vec::new()))?;
         let mut partitioned = PartitionRunStream::new(stream, self.partition_fields.clone());
         let mut current: Option<OpenFileSink> = None;
         let mut finishing =
@@ -443,13 +481,8 @@ impl PartitionedOutputWriter {
     async fn write_nosort_multi(
         &self,
         stream: SendableRecordBatchStream,
+        context: PartitionProjection,
     ) -> std::result::Result<FileOutputReport, FileOutputFailure> {
-        let context = PartitionProjection::new(
-            &stream.schema(),
-            &self.partition_fields,
-            &self.exclude_columns,
-        )
-        .map_err(|error| FileOutputFailure::new(error, Vec::new(), Vec::new()))?;
         let mut partitioned = PartitionRunStream::new(stream, self.partition_fields.clone());
         let mut open = HashMap::<String, OpenFileSink>::new();
 
@@ -509,14 +542,9 @@ impl PartitionedOutputWriter {
     async fn write_nosort_evict(
         &self,
         stream: SendableRecordBatchStream,
+        context: PartitionProjection,
         max_open: NonZeroUsize,
     ) -> std::result::Result<FileOutputReport, FileOutputFailure> {
-        let context = PartitionProjection::new(
-            &stream.schema(),
-            &self.partition_fields,
-            &self.exclude_columns,
-        )
-        .map_err(|error| FileOutputFailure::new(error, Vec::new(), Vec::new()))?;
         let mut partitioned = PartitionRunStream::new(stream, self.partition_fields.clone());
         let mut open = LruCache::<String, OpenFileSink>::new(max_open);
         let mut file_numbers = HashMap::<String, usize>::new();
@@ -1026,14 +1054,22 @@ mod tests {
     fn scripted_partition_writer(
         pattern: &std::path::Path,
         state: Arc<Mutex<ScriptedState>>,
-    ) -> PartitionedOutputWriter {
-        PartitionedOutputWriter {
-            storage: silk_chiffon_test_support::local_storage_session(),
-            sink_binding: Arc::new(ScriptedSinkBinding { state }),
-            partition_fields: vec!["category".to_owned()],
-            template: OutputTargetTemplate::new(pattern.to_string_lossy().into_owned()).unwrap(),
-            exclude_columns: Vec::new(),
-            preparation: OutputPreparation::new(ExistingOutput::Allow, false),
+        strategy: PartitionStrategy,
+        limit: usize,
+    ) -> BoundFileOutput {
+        BoundFileOutput::Partitioned {
+            writer: PartitionedOutputWriter {
+                storage: silk_chiffon_test_support::local_storage_session(),
+                sink_binding: Arc::new(ScriptedSinkBinding { state }),
+                partition_fields: vec!["category".to_owned()],
+                template: OutputTargetTemplate::new(pattern.to_string_lossy().into_owned())
+                    .unwrap(),
+                exclude_columns: Vec::new(),
+                preparation: OutputPreparation::new(ExistingOutput::Allow, false),
+            },
+            strategy,
+            max_open: NonZeroUsize::new(limit).unwrap(),
+            finishing_limit: limit,
         }
     }
 
@@ -1057,7 +1093,6 @@ mod tests {
                 aborts: Arc::clone(&aborts),
             }),
             stream,
-            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -1074,14 +1109,19 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let pattern = temporary.path().join("{{category}}.arrow");
         let state = Arc::new(Mutex::new(ScriptedState::default()));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::SortSingle,
+            16,
+        );
 
         // more partitions than may finish at once, so the writer has to wait
         // for one of them before it starts another
         let names: Vec<String> = (0..40).map(|index| format!("p{index:02}")).collect();
         let values: Vec<&str> = names.iter().flat_map(|name| [name.as_str(); 2]).collect();
         let report = writer
-            .write_sort_single(partition_stream(&values), 16)
+            .write(partition_stream(&values), false)
             .await
             .unwrap();
 
@@ -1113,14 +1153,17 @@ mod tests {
             hold_finish: Some(("a.arrow".to_owned(), Arc::clone(&release))),
             ..ScriptedState::default()
         }));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::SortSingle,
+            2,
+        );
         let names = ["a", "b", "c", "d", "e", "f"];
-        let write = tokio::spawn(async move {
-            writer
-                .write_sort_single(partition_stream(&names), 2)
-                .await
-                .unwrap()
-        });
+        let write =
+            tokio::spawn(
+                async move { writer.write(partition_stream(&names), false).await.unwrap() },
+            );
 
         // two may finish at once, and `a` is one of them until it is released
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1162,10 +1205,15 @@ mod tests {
             fail_finish: Some("b.arrow".to_owned()),
             ..ScriptedState::default()
         }));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::SortSingle,
+            16,
+        );
 
         let failure = writer
-            .write_sort_single(partition_stream(&["a", "b", "c"]), 16)
+            .write(partition_stream(&["a", "b", "c"]), true)
             .await
             .unwrap_err();
 
@@ -1175,6 +1223,7 @@ mod tests {
             "{message}"
         );
         // `c` was already written when `b` failed, so it is completed and reported
+        assert!(failure.report().has_schema());
         let reported: Vec<&str> = failure
             .report()
             .outputs()
@@ -1206,10 +1255,15 @@ mod tests {
             fail_open: Some("b.arrow".to_owned()),
             ..ScriptedState::default()
         }));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::NosortMulti,
+            1,
+        );
 
         let failure = writer
-            .write_nosort_multi(partition_stream(&["a", "b"]))
+            .write(partition_stream(&["a", "b"]), false)
             .await
             .unwrap_err();
 
@@ -1241,10 +1295,15 @@ mod tests {
             fail_abort: Some("c.arrow".to_owned()),
             ..ScriptedState::default()
         }));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::NosortMulti,
+            1,
+        );
 
         let failure = writer
-            .write_nosort_multi(partition_stream(&["c", "a", "b"]))
+            .write(partition_stream(&["c", "a", "b"]), false)
             .await
             .unwrap_err();
 
@@ -1277,13 +1336,15 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let pattern = temporary.path().join("{{category}}_{{file_number}}.arrow");
         let state = Arc::new(Mutex::new(ScriptedState::default()));
-        let writer = scripted_partition_writer(&pattern, Arc::clone(&state));
+        let writer = scripted_partition_writer(
+            &pattern,
+            Arc::clone(&state),
+            PartitionStrategy::NosortEvict,
+            1,
+        );
 
         let report = writer
-            .write_nosort_evict(
-                partition_stream(&["a", "b", "a"]),
-                NonZeroUsize::new(1).unwrap(),
-            )
+            .write(partition_stream(&["a", "b", "a"]), false)
             .await
             .unwrap();
 

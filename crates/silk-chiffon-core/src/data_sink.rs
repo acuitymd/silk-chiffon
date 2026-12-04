@@ -14,6 +14,12 @@ use url::Url;
 /// [`DataSink`] values without rebuilding that state for each file.
 #[async_trait]
 pub trait SinkBinding: Send + Sync {
+    /// Returns the Arrow schema a reader sees for the projected input schema.
+    /// Formats that coerce types when writing override this for output reports.
+    fn output_schema(&self, projected_schema: SchemaRef) -> Result<SchemaRef> {
+        Ok(projected_schema)
+    }
+
     /// Opens a sink for one prepared output target and its projected schema.
     async fn open_sink(
         &self,

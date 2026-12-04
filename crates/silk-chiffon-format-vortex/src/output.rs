@@ -59,6 +59,12 @@ struct OutputBinding {
 
 #[async_trait]
 impl SinkBinding for OutputBinding {
+    fn output_schema(&self, projected_schema: SchemaRef) -> Result<SchemaRef> {
+        let arrow = self.session.arrow();
+        let dtype = arrow.from_arrow_schema(&projected_schema)?;
+        Ok(Arc::new(arrow.to_arrow_schema(&dtype)?))
+    }
+
     async fn open_sink(
         &self,
         target: PreparedOutputTarget,

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use arrow::array::ArrayRef;
 use arrow::util::display::ArrayFormatter;
+use arrow_schema::{Schema, SchemaRef};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -29,9 +30,11 @@ pub(in crate::commands::transform) struct PartitionFieldValue {
 }
 
 /// Deterministic inventory of outputs completed before success or failure.
-#[derive(Clone, Debug, Serialize)]
-#[serde(transparent)]
-pub(in crate::commands::transform) struct FileOutputReport(Vec<CompletedFileOutput>);
+#[derive(Clone, Debug)]
+pub(in crate::commands::transform) struct FileOutputReport {
+    outputs: Vec<CompletedFileOutput>,
+    pub(super) schema: Option<SchemaRef>,
+}
 
 impl FileOutputReport {
     pub(in crate::commands::transform) fn new(mut outputs: Vec<CompletedFileOutput>) -> Self {
@@ -39,11 +42,34 @@ impl FileOutputReport {
             output.durable_locations.sort();
         }
         outputs.sort_by(|left, right| left.durable_locations[0].cmp(&right.durable_locations[0]));
-        Self(outputs)
+        Self {
+            outputs,
+            schema: None,
+        }
     }
 
     pub(in crate::commands::transform) fn outputs(&self) -> &[CompletedFileOutput] {
-        &self.0
+        &self.outputs
+    }
+
+    pub(in crate::commands::transform) fn has_schema(&self) -> bool {
+        self.schema.is_some()
+    }
+
+    pub(in crate::commands::transform) fn to_json(&self) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct WithSchema<'a> {
+            schema: &'a Schema,
+            outputs: &'a [CompletedFileOutput],
+        }
+
+        match self.schema.as_deref() {
+            Some(schema) => serde_json::to_string_pretty(&WithSchema {
+                schema,
+                outputs: &self.outputs,
+            }),
+            None => serde_json::to_string_pretty(&self.outputs),
+        }
     }
 }
 

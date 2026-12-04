@@ -53,6 +53,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         exclude_columns,
         list_outputs,
         list_outputs_file,
+        output_schema,
         output_hash,
         create_dirs,
         overwrite,
@@ -81,6 +82,10 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         input_schemes,
         output_schemes,
     } = args;
+
+    if output_schema && !matches!(list_outputs, Some(PresentationMode::Json)) {
+        anyhow::bail!("--output-schema requires --list-outputs json");
+    }
 
     let usable_cpus = thread_budget
         .map(|spec| spec.resolve())
@@ -373,12 +378,13 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         .await?;
 
     let report = match output
-        .write(begin_execution(prepared, max_spill_size)?)
+        .write(begin_execution(prepared, max_spill_size)?, output_schema)
         .await
     {
         Ok(report) => report,
         Err(failure) => {
             if let Some(mode) = list_outputs_mode
+                && (!output_schema || failure.report().has_schema())
                 && let Err(reporting) =
                     print_output_files(failure.report(), mode, list_outputs_file.as_deref())
             {
@@ -558,7 +564,7 @@ fn print_output_files(
 
             builder.build().with(Style::rounded()).to_string()
         }
-        PresentationMode::Json => serde_json::to_string_pretty(report)?,
+        PresentationMode::Json => report.to_json()?,
     };
 
     if let Some(path) = output_path {

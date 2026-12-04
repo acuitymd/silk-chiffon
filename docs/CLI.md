@@ -197,6 +197,9 @@ Examples:
 - `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write output file listing to a file instead of stdout.
 
   Refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The outputs stay, and the transform fails without a listing.
+- `--output-schema` — Include the output schema once in the JSON file listing.
+
+  Requires --list-outputs json. The listing becomes an object with schema (the Arrow schema) and outputs (the file array).
 - `--output-hash <OUTPUT_HASH>` — Add these digests of each output file to the output listing (comma-separated).
 
   Each digest is computed from the bytes as they are written, so nothing is read back.
