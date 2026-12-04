@@ -198,7 +198,7 @@ silk-chiffon transform --from events.arrow --to events.parquet \
 
 In JSON, `--list-outputs` alone returns a file array. `--list-schema` alone returns a schema object with a `fields` array. Together they return an object with `schema` and `outputs`. Each field reports its `name`, Arrow `data_type`, and `nullable` boolean, including fields nested inside a type. Silk Chiffon derives the schema in memory after column exclusion and any format-specific type conversions.
 
-If writing fails, the file listing names the files that completed before the failure. If the writer cannot derive a schema, the JSON schema value is `null` and the file list is empty.
+If writing fails, the file listing names the files that completed before the failure. If the writer cannot derive a schema, the JSON schema value is `null` and the file list is empty. `--list-schema` accepts up to 32 nested type levels. A deeper schema fails before the transform writes files.
 
 `--list-outputs-file` writes the requested listings to a file instead of stdout, replacing what the file held. It refuses a path that resolves to a file the transform wrote, after following symlinks and `..`. The transform has finished by then, so the outputs stay and the run fails without a listing.
 

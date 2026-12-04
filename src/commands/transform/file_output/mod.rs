@@ -30,7 +30,7 @@ use partition_runs::{
     validate_partition_columns_primitive,
 };
 pub(super) use report::FileOutputReport;
-use report::{CompletedFileOutput, partition_field_values};
+use report::{CompletedFileOutput, ReportedSchema, partition_field_values, validate_schema_depth};
 use target_template::OutputTargetTemplate;
 
 pub(super) enum FileOutputRequest {
@@ -252,7 +252,7 @@ impl BoundFileOutput {
                     None => stream,
                 };
                 schema = include_schema
-                    .then(|| sink_binding.output_schema(stream.schema()))
+                    .then(|| resolve_reported_schema(sink_binding.as_ref(), stream.schema()))
                     .transpose()
                     .map_err(FileOutputFailure::before_writes)?;
                 write_exact(reference, target, sink_binding, stream).await
@@ -271,9 +271,10 @@ impl BoundFileOutput {
                 .map_err(FileOutputFailure::before_writes)?;
                 schema = include_schema
                     .then(|| {
-                        writer
-                            .sink_binding
-                            .output_schema(Arc::clone(&projection.projected_schema))
+                        resolve_reported_schema(
+                            writer.sink_binding.as_ref(),
+                            Arc::clone(&projection.projected_schema),
+                        )
                     })
                     .transpose()
                     .map_err(FileOutputFailure::before_writes)?;
@@ -302,6 +303,15 @@ impl BoundFileOutput {
         report.schema = schema;
         result
     }
+}
+
+fn resolve_reported_schema(
+    sink_binding: &dyn SinkBinding,
+    projected_schema: SchemaRef,
+) -> Result<ReportedSchema> {
+    validate_schema_depth(&projected_schema)?;
+    let schema = sink_binding.output_schema(projected_schema)?;
+    ReportedSchema::from_arrow(&schema)
 }
 
 pub(super) struct FileOutputFailure {

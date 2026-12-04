@@ -536,7 +536,7 @@ fn print_file_report(
         PresentationMode::Text => {
             let mut sections = Vec::new();
             if include_schema {
-                sections.push(report.schema_text()?);
+                sections.push(report.schema_text());
             }
             if include_outputs && !report.outputs().is_empty() {
                 sections.push(render_output_table(report, output_path.is_none()));
