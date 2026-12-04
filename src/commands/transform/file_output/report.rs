@@ -127,21 +127,19 @@ fn reported_schema(schema: &Schema) -> serde_json::Result<ReportedSchema<'_>> {
 
 // Arrow's type representation embeds serialized fields for nested types.
 fn retain_reported_field_properties(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            if object.contains_key("data_type") {
-                object.retain(|key, _| matches!(key.as_str(), "name" | "data_type" | "nullable"));
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(object) => {
+                if object.contains_key("data_type") {
+                    object
+                        .retain(|key, _| matches!(key.as_str(), "name" | "data_type" | "nullable"));
+                }
+                pending.extend(object.values_mut());
             }
-            for value in object.values_mut() {
-                retain_reported_field_properties(value);
-            }
+            Value::Array(values) => pending.extend(values),
+            _ => {}
         }
-        Value::Array(values) => {
-            for value in values {
-                retain_reported_field_properties(value);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -303,6 +301,38 @@ mod tests {
         let text = report.schema_text().unwrap();
         assert!(text.contains(r#""name":"item""#) && text.contains(r#""nullable":true"#));
         assert!(!text.contains("metadata"));
+    }
+
+    #[test]
+    fn nested_field_cleanup_fits_on_a_small_stack() {
+        let field = serde_json::json!({
+            "name": "item",
+            "data_type": "Int32",
+            "nullable": true,
+            "metadata": {"tag": "example"},
+        });
+        let depth = 2_048;
+        let nested = (0..depth).fold(field, |value, _| Value::Array(vec![value]));
+        let mut cleaned = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                let mut nested = nested;
+                retain_reported_field_properties(&mut nested);
+                nested
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for _ in 0..depth {
+            let Value::Array(mut children) = cleaned else {
+                panic!("the nested type must still be an array");
+            };
+            cleaned = children.pop().unwrap();
+        }
+        assert_eq!(
+            cleaned,
+            serde_json::json!({"name": "item", "data_type": "Int32", "nullable": true})
+        );
     }
 
     #[test]
