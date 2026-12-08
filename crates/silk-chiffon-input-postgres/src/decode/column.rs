@@ -65,12 +65,12 @@ pub(super) fn column_decoder(postgres_type: &Type, field: &Field) -> Box<dyn Col
         DataType::Float64 => primitives::<Float64Type>(data_type, float8_from_sql),
         DataType::Decimal128(precision, scale) => {
             primitives::<Decimal128Type>(data_type, move |field| {
-                Ok(numeric_from_sql(field, precision, scale)?.as_i128())
+                numeric_from_sql::<Decimal128Type>(field, precision, scale)
             })
         }
         DataType::Decimal256(precision, scale) => {
             primitives::<Decimal256Type>(data_type, move |field| {
-                numeric_from_sql(field, precision, scale)
+                numeric_from_sql::<Decimal256Type>(field, precision, scale)
             })
         }
         DataType::Date32 => primitives::<Date32Type>(data_type, date),

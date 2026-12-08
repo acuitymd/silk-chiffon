@@ -16,7 +16,6 @@ arrow.workspace = true
 arrow-schema = { version = "^60.2.0", features = ["canonical_extension_types"] }
 clap.workspace = true
 datafusion.workspace = true
-fastnum = { version = "^0.7.5", features = ["tokio-postgres"] }
 futures.workspace = true
 percent-encoding = "^2.3.2"
 postgres-protocol = "^0.6.13"

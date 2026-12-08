@@ -411,7 +411,6 @@ fn values_without_an_exact_arrow_equivalent_are_errors() {
         ("negative_infinite_numeric", Type::NUMERIC, infinite),
         ("whole_digit_39", Type::NUMERIC, too_many_digits),
         ("fractional_digit_39", Type::NUMERIC, too_many_digits),
-        // fastnum alone decodes these as 0 and 1 in a release build
         ("huge", Type::NUMERIC, too_many_digits),
         ("huger", Type::NUMERIC, too_many_digits),
         ("infinite_day", Type::DATE, infinite_date),

@@ -1,6 +1,7 @@
 -- Writes the .copy files in this directory, which are binary COPY output from Postgres 17.
 -- Run from here: psql --set ON_ERROR_STOP=1 --file capture.sql
--- A new run changes the OIDs of mood and code in lists.copy.
+-- On a new server, the files come out the same. A second run there changes the OIDs of mood and code
+-- in lists.copy.
 
 CREATE TYPE pg_temp.mood AS ENUM ('calm', 'busy');
 CREATE DOMAIN pg_temp.code AS varchar(10);
