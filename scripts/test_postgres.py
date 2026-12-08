@@ -7,8 +7,8 @@
 """Run the Postgres input tests that need a server.
 
 For each version, this starts a `postgres` container with new TLS certificates, runs the ignored
-tests of silk-chiffon-input-postgres against it, and removes the container. It needs Docker and
-cargo-nextest.
+tests of silk-chiffon-input-postgres and those in tests/postgres_transform.rs against it, and removes
+the container. It needs Docker and cargo-nextest.
 
     just test-postgres                         Postgres 14 and 19
     just test-postgres --version 17            one version, or several if the flag is repeated
@@ -112,7 +112,8 @@ def run_tests(version: str, filters: list[str]) -> bool:
             tests = subprocess.run(
                 [
                     *("cargo", "nextest", "run", "--locked", "--no-fail-fast"),
-                    *("--package", "silk-chiffon-input-postgres"),
+                    *("--package", "silk-chiffon-input-postgres", "--lib"),
+                    *("--package", "silk_chiffon", "--test", "postgres_transform"),
                     *("--run-ignored", "only"),
                     *filters,
                 ],

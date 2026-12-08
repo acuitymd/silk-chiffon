@@ -221,6 +221,16 @@ fn registered_arguments_are_present_in_help_and_completions() {
     }
     #[cfg(not(feature = "bigquery"))]
     assert!(!help.contains("--bqs-"));
+    #[cfg(feature = "postgres")]
+    for option in [
+        "--postgres-query",
+        "--postgres-max-connections",
+        "--postgres-enable-row-security",
+    ] {
+        assert!(help.contains(option));
+    }
+    #[cfg(not(feature = "postgres"))]
+    assert!(!help.contains("--postgres-"));
 
     let mut completions = Vec::new();
     clap_complete::generate(
@@ -247,6 +257,28 @@ fn registered_arguments_are_present_in_help_and_completions() {
     assert!(completions.contains("--bqs-session-project"));
     #[cfg(not(feature = "bigquery"))]
     assert!(!completions.contains("--bqs-"));
+    #[cfg(feature = "postgres")]
+    assert!(completions.contains("--postgres-query"));
+    #[cfg(not(feature = "postgres"))]
+    assert!(!completions.contains("--postgres-"));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_rejected_service_input_pattern_does_not_print_its_password() {
+    let cli = Cli::try_parse_from([
+        "silk-chiffon",
+        "transform",
+        "--from-pattern",
+        "postgres://reader:secret@db.example.com/sales",
+        "--to",
+        "output.arrow",
+    ])
+    .unwrap();
+
+    let error = format!("{:?}", cli.command.execute().await.unwrap_err());
+    assert!(error.contains("does not support --from-pattern"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
 }
 
 #[cfg(feature = "local-bare-paths")]

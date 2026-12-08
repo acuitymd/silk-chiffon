@@ -594,6 +594,17 @@ Examples:
 - `--bqs-read-retry-max-backoff <DURATION>` — Cap ReadRows retry backoff
 
   Default value: `60s`
+- `--postgres-query <SQL>` — Read the result of this Postgres query instead of a table.
+
+  The server runs the query, which must be one Postgres SQL statement that returns rows. Every Postgres --from must name only a database, as in postgres://host/database, and the query runs against each one. --query runs afterward, over the combined results.
+- `--postgres-max-connections <COUNT>` — Limit the connections used to read one table.
+
+  The limit applies to each table separately. A query is not split across connections.
+
+  Default value: `4`
+- `--postgres-enable-row-security` — Read only the rows that row-level security policies allow.
+
+  Without this flag, a read that a policy would filter is an error, so that missing rows do not go unnoticed.
 
 ## `silk-chiffon detect`
 

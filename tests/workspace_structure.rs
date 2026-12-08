@@ -97,8 +97,11 @@ fn root_defaults_compose_every_input_provider() {
     let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("workspace manifest should be readable");
 
-    assert!(manifest.contains(r#"default = ["local-bare-paths", "gcs", "s3", "bigquery"]"#));
+    assert!(
+        manifest.contains(r#"default = ["local-bare-paths", "gcs", "s3", "bigquery", "postgres"]"#)
+    );
     assert!(manifest.contains(r#"bigquery = ["dep:silk-chiffon-input-bigquery"]"#));
+    assert!(manifest.contains(r#"postgres = ["dep:silk-chiffon-input-postgres"]"#));
 }
 
 #[test]

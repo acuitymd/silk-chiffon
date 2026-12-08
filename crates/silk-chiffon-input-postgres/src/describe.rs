@@ -66,7 +66,7 @@ const RELATION_SQL: &str = "
     WHERE relation.oid = $1::text::regclass
 ";
 
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing reads a source yet"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing splits a table yet"))]
 pub(crate) struct DescribedSource {
     pub(crate) schema: SchemaRef,
     /// The Postgres type of each field in `schema`.
@@ -92,7 +92,6 @@ pub(crate) struct Relation {
 ///
 /// This can replace the session's transaction. The last one keeps a lock on the source's tables and
 /// partitions, so nobody can truncate them or change their columns until the session is dropped.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing reads a source yet"))]
 pub(crate) async fn describe(session: &Session, source: &Source) -> Result<DescribedSource> {
     match source {
         Source::Table { schema, table } => describe_table(session, schema, table)

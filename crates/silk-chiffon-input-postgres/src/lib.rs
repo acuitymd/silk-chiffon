@@ -4,9 +4,12 @@
 //! reads remain private to this crate.
 
 mod args;
+mod copy_stream;
 mod decode;
 mod describe;
+mod execution;
 mod password;
+mod provider;
 mod reference;
 mod session;
 #[cfg(test)]
@@ -16,12 +19,14 @@ mod types;
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
 use futures::future::BoxFuture;
 use silk_chiffon_core::ServiceInputDefinition;
 
 use args::PostgresInputArgs;
+use password::find_password;
+use provider::PostgresTable;
 use reference::PostgresReference;
 
 /// Returns the Postgres service-input definition registered by a host application.
@@ -39,8 +44,11 @@ fn create_provider<'a>(
     args: &'a PostgresInputArgs,
 ) -> BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
     Box::pin(async move {
-        PostgresReference::parse(reference, args.query.as_deref(), |name| std::env::var(name))?;
-        bail!("reading from Postgres is not implemented yet")
+        let reference =
+            PostgresReference::parse(reference, args.query.as_deref(), |name| std::env::var(name))?;
+        let password = find_password(&reference, |name| std::env::var_os(name));
+        let table = PostgresTable::open(reference, password, args.enable_row_security).await?;
+        Ok(Arc::new(table) as Arc<dyn TableProvider>)
     })
 }
 

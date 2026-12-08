@@ -65,7 +65,7 @@ lint-fix-linux: _check-zigbuild
 alias lint := lint-fix
 
 docs:
-    cargo run --features docs,gcs,s3,bigquery --example gen-docs
+    cargo run --features docs,gcs,s3,bigquery,postgres --example gen-docs
     dprint fmt docs/CLI.md
 
 test-bigquery:
@@ -82,7 +82,8 @@ check-bigquery-features:
     cargo check --no-default-features --features bigquery
     cargo check --no-default-features --features gcs,bigquery
     cargo check --no-default-features --features s3,bigquery
-    cargo check --no-default-features --features local-bare-paths,gcs,s3,bigquery
+    cargo check --no-default-features --features postgres
+    cargo check --no-default-features --features local-bare-paths,gcs,s3,bigquery,postgres
     cargo check --all-features
 
 test-bigquery-live:

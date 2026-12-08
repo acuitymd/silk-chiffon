@@ -75,6 +75,7 @@ silk-chiffon-format-arrow = { path = "crates/silk-chiffon-format-arrow" }
 silk-chiffon-format-parquet = { path = "crates/silk-chiffon-format-parquet" }
 silk-chiffon-format-vortex = { path = "crates/silk-chiffon-format-vortex" }
 silk-chiffon-input-bigquery = { path = "crates/silk-chiffon-input-bigquery", optional = true }
+silk-chiffon-input-postgres = { path = "crates/silk-chiffon-input-postgres", optional = true }
 silk-chiffon-inspection-output = { path = "crates/silk-chiffon-inspection-output" }
 silk-chiffon-storage = { path = "crates/silk-chiffon-storage", default-features = false }
 strum_macros = "^0.28.0"
@@ -95,12 +96,13 @@ chrono = "^0.4.45"
 chrono-tz = "^0.10.4"
 
 [features]
-default = ["local-bare-paths", "gcs", "s3", "bigquery"]
+default = ["local-bare-paths", "gcs", "s3", "bigquery", "postgres"]
 bigquery = ["dep:silk-chiffon-input-bigquery"]
 bigquery-integration-tests = ["bigquery", "local-bare-paths", "silk-chiffon-input-bigquery/integration-test-support"]
 gcs = ["silk-chiffon-storage/gcs"]
 local = ["silk-chiffon-storage/local"]
 local-bare-paths = ["local", "silk-chiffon-storage/local-bare-paths"]
+postgres = ["dep:silk-chiffon-input-postgres"]
 s3 = ["silk-chiffon-storage/s3"]
 # generates docs/CLI.md from the clap definitions; kept optional so clap-markdown
 # stays out of the release binary. Run `just docs` (or `just verify`).
@@ -123,6 +125,7 @@ prost-types = "^0.14.6"
 rand = "^0.10.4"
 silk-chiffon-test-support = { path = "crates/silk-chiffon-test-support" }
 tempfile = "^3.27.0"
+tokio-postgres = "^0.7.19"
 tonic = { version = "^0.14.9", features = ["router"] }
 tonic-prost = "^0.14.9"
 
@@ -137,6 +140,10 @@ required-features = ["bigquery-integration-tests"]
 [[test]]
 name = "cloud_live_soak"
 required-features = ["bigquery", "gcs", "s3"]
+
+[[test]]
+name = "postgres_transform"
+required-features = ["local-bare-paths", "postgres"]
 
 [[example]]
 name = "gen-docs"

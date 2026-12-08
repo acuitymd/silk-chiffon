@@ -45,10 +45,6 @@ pub(crate) struct BatchBuilder {
     rows: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the COPY reader is not written yet")
-)]
 impl BatchBuilder {
     /// Creates a builder for columns of `types`, which `arrow_field` mapped to the fields of
     /// `schema`.

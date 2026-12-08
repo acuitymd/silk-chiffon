@@ -1,7 +1,14 @@
 //! Connections to Postgres.
 
+use std::{
+    future::pending,
+    sync::{Mutex, PoisonError},
+    thread,
+    time::Duration,
+};
+
 use anyhow::{Context, Result, anyhow};
-use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
+use tokio::{net::lookup_host, runtime, task::JoinHandle, time::timeout};
 use tokio_postgres::{Client, Config, Connection, Socket, config::SslMode, tls::MakeTlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -10,23 +17,18 @@ use crate::{
     tls,
 };
 
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A connection with an open read-only transaction.
 ///
 /// Dropping a session closes its connection, but does not cancel a statement that is running.
 pub(crate) struct Session {
     pub(crate) client: Client,
-    /// Returns the reason when the server or the network closes the connection.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the COPY reader is not written yet")
-    )]
-    pub(crate) connection: JoinHandle<Result<(), tokio_postgres::Error>>,
+    /// Returns the reason when the server or the network closes the connection. `None` after `run`
+    /// reported it.
+    connection: Mutex<Option<JoinHandle<Result<(), tokio_postgres::Error>>>>,
     /// A cancel request needs this, because it opens its own connection.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the COPY reader is not written yet")
-    )]
-    pub(crate) tls: MakeRustlsConnect,
+    tls: MakeRustlsConnect,
     enable_row_security: bool,
 }
 
@@ -35,7 +37,6 @@ impl Session {
     ///
     /// Unless `enable_row_security` is set, a statement that a row-level security policy would
     /// filter is an error.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing reads a source yet"))]
     pub(crate) async fn open(
         reference: &PostgresReference,
         password: Option<&[u8]>,
@@ -49,7 +50,7 @@ impl Session {
 
         let session = Self {
             client,
-            connection,
+            connection: Mutex::new(Some(connection)),
             tls,
             enable_row_security,
         };
@@ -61,6 +62,51 @@ impl Session {
     pub(crate) async fn begin_again(&self) -> Result<()> {
         self.client.batch_execute("ROLLBACK").await?;
         self.begin().await
+    }
+
+    /// Waits for a statement of `client`.
+    ///
+    /// If the connection closed, the client does not say why. This returns the reason instead.
+    pub(crate) async fn run<T>(
+        &self,
+        statement: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        let error = match statement.await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if error.is_closed() && self.client.is_closed() {
+            let connection = self
+                .connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(connection) = connection
+                && let Ok(Err(reason)) = connection.await
+            {
+                return Err(reason.into());
+            }
+        }
+        Err(error.into())
+    }
+
+    /// Asks the server to cancel the statement that this session runs, without waiting for it.
+    pub(crate) fn cancel(&self) {
+        let token = self.client.cancel_token();
+        let tls = self.tls.clone();
+        let request = thread::spawn(move || {
+            let request = async { timeout(CANCEL_TIMEOUT, token.cancel_query(tls)).await };
+            let runtime = runtime::Builder::new_current_thread().enable_all().build();
+            // nothing can be done about a request that fails
+            let _ = runtime.map(|runtime| runtime.block_on(request));
+        });
+        // A failed command exits soon after this, which would stop the request. Its runtime first drops
+        // this task, and that waits for the request.
+        let request = JoinOnDrop(Some(request));
+        tokio::spawn(async move {
+            let _request = request;
+            pending::<()>().await;
+        });
     }
 
     async fn begin(&self) -> Result<()> {
@@ -75,6 +121,16 @@ impl Session {
             ))
             .await
             .context("cannot begin a Postgres transaction")
+    }
+}
+
+struct JoinOnDrop(Option<thread::JoinHandle<()>>);
+
+impl Drop for JoinOnDrop {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -137,7 +193,7 @@ async fn connect(
 
 #[cfg(test)]
 mod tests {
-    use std::{env::VarError, time::Duration};
+    use std::env::VarError;
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -325,8 +381,7 @@ mod tests {
         // the server ignores a request that arrives before the query, so repeat it
         let cancel = async {
             loop {
-                let token = session.client.cancel_token();
-                token.cancel_query(session.tls.clone()).await.unwrap();
+                session.cancel();
                 sleep(Duration::from_millis(50)).await;
             }
         };
@@ -335,16 +390,5 @@ mod tests {
             () = cancel => unreachable!(),
         };
         assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
-    }
-
-    #[tokio::test]
-    #[ignore = "needs the server from `just test-postgres`"]
-    async fn the_connection_task_returns_why_the_server_closed_it() {
-        let options = "?options=-c%20idle_in_transaction_session_timeout%3D100";
-        let session = open("localhost", options).await.unwrap();
-
-        let error = session.connection.await.unwrap().unwrap_err();
-        let message = error.as_db_error().unwrap().message();
-        assert!(message.contains("idle-in-transaction timeout"), "{message}");
     }
 }

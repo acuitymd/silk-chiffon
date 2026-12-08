@@ -20,7 +20,6 @@ struct UnsafePasswordFile(PathBuf);
 /// `~/.pgpass`.
 ///
 /// A file that cannot be used is not an error, because the server may not ask for a password.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing opens a session yet"))]
 pub(crate) fn find_password(
     reference: &PostgresReference,
     env: impl Fn(&str) -> Option<OsString>,
