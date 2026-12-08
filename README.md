@@ -221,7 +221,7 @@ silk-chiffon transform \
 **Literals.** Two types need a special form in `--query`:
 
 - **`uuid`:** use the 32 hex digits, as in `WHERE id = X'a0eebc999c0b4ef8bb6d6bb9bd380a11'`. A comparison with text is an error.
-- **`numeric` without a declared precision:** quote a number that has a fraction, as in `WHERE weight = '19.99'`. Without quotes, DataFusion reads it as a floating-point number and converts it to `19.98999999999999912875...`. Then `=` finds nothing, and `>` can include 19.99 itself. The same happens with such a column in an Arrow file. Integers work without quotes, and so do columns such as `numeric(12,3)`.
+- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes.
 
 #### Grants and row-level security
 
