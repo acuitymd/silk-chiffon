@@ -25,10 +25,6 @@ pub(crate) struct UnsupportedType {
 ///
 /// `type_modifier` comes from Postgres's description of the column, and holds the precision and scale
 /// of a `numeric`. For an array, it applies to the elements.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing describes a source yet")
-)]
 pub(crate) fn arrow_field(
     name: &str,
     postgres_type: &Type,

@@ -5,7 +5,13 @@
 
 mod args;
 mod decode;
+mod describe;
+mod password;
 mod reference;
+mod session;
+#[cfg(test)]
+mod test_postgres;
+mod tls;
 mod types;
 
 use std::sync::Arc;

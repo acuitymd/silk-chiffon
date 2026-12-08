@@ -88,6 +88,10 @@ check-bigquery-features:
 test-bigquery-live:
     cargo test -p silk-chiffon-input-bigquery --lib provider::tests::live_small_table_writes_arrow_and_parquet -- --ignored --exact
 
+# run the Postgres tests that need a server; see scripts/test_postgres.py
+test-postgres *args:
+    RUST_BACKTRACE=1 uv run scripts/test_postgres.py {{args}}
+
 test-bigquery-benchmark:
     uv run python -W error::ResourceWarning -m unittest scripts/tests/test_bqs_benchmark.py
 

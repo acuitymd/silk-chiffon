@@ -42,6 +42,7 @@ pub(crate) enum Host {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TlsSettings {
     pub(crate) mode: TlsMode,
+    /// With `VerifyFull`, `None` means the authorities that the system trusts.
     pub(crate) root_certificate: Option<PathBuf>,
 }
 
@@ -174,16 +175,29 @@ impl PostgresReference {
             None => DEFAULT_PORT,
         };
         let (_, user) = setting("user", "PGUSER")?.ok_or(PostgresReferenceError::MissingUser)?;
-        let root_certificate =
-            setting("sslrootcert", "PGSSLROOTCERT")?.map(|(_, path)| PathBuf::from(path));
-        let sslmode = setting("sslmode", "PGSSLMODE")?
-            .map(|(name, mode)| {
-                TlsMode::from_sslmode(&mode).ok_or(PostgresReferenceError::InvalidSetting {
+        let root_certificate = setting("sslrootcert", "PGSSLROOTCERT")?.map(|(_, path)| path);
+        let system_roots = root_certificate.as_deref() == Some("system");
+        let root_certificate = root_certificate
+            .filter(|_| !system_roots)
+            .map(PathBuf::from);
+        let sslmode = match setting("sslmode", "PGSSLMODE")? {
+            Some((name, mode)) => {
+                let mode = TlsMode::from_sslmode(&mode).ok_or(PostgresReferenceError::InvalidSetting {
                     name,
                     expected: "verify-full, verify-ca, require, or disable; prefer and allow can fall back to an unencrypted connection",
-                })
-            })
-            .transpose()?;
+                })?;
+                // as in libpq, because the system trusts authorities that give anyone a certificate,
+                // and only `verify-full` checks whose it is
+                if system_roots && mode != TlsMode::VerifyFull {
+                    return Err(PostgresReferenceError::InvalidSetting {
+                        name,
+                        expected: "verify-full with sslrootcert=system",
+                    });
+                }
+                Some(mode)
+            }
+            None => system_roots.then_some(TlsMode::VerifyFull),
+        };
         let mode = match (&host, sslmode) {
             // as in libpq, because Postgres does not offer TLS on Unix sockets
             (Host::SocketDirectory(_), _) => TlsMode::Disable,
@@ -564,6 +578,32 @@ mod tests {
         // the certificate raises only `require`
         assert_eq!(mode("?sslmode=disable", &[certificate]), TlsMode::Disable);
         assert_eq!(mode("", &[certificate]), TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn system_root_certificates_need_verify_full() {
+        let tls = |input: &str| parse(input).unwrap().tls;
+        let verify_full = TlsSettings {
+            mode: TlsMode::VerifyFull,
+            root_certificate: None,
+        };
+        let local = "postgres://localhost/sales/public/orders?sslrootcert=system";
+        assert_eq!(tls(local), verify_full);
+        assert_eq!(tls(&format!("{local}&sslmode=verify-full")), verify_full);
+        // libpq's docs use this for a file that is called system
+        assert_eq!(
+            tls(&local.replace("system", "./system")).root_certificate,
+            Some("./system".into())
+        );
+
+        let socket = "postgres://reader@%2Ftmp/sales/public/orders?sslrootcert=system";
+        assert_eq!(tls(socket).mode, TlsMode::Disable);
+        for input in [local, socket] {
+            for mode in ["verify-ca", "require", "disable"] {
+                let error = message(parse(&format!("{input}&sslmode={mode}")));
+                assert!(error.contains("sslmode must be verify-full"), "{error}");
+            }
+        }
     }
 
     #[test]
