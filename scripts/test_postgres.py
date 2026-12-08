@@ -51,8 +51,11 @@ exec docker-entrypoint.sh postgres \
 
 # The standby cancels a read one second after it conflicts with a change from the primary. With the
 # feedback, the primary keeps old rows that a read on the standby needs, so only locks can conflict.
+# With the slot, it also keeps the WAL that the standby does not have yet. Without one, a checkpoint can
+# remove it, and the standby never catches up. CREATE DATABASE runs a checkpoint before Postgres 15.
 STANDBY = """
-pg_basebackup --pgdata=/tmp/standby --write-recovery-conf --checkpoint=fast
+pg_basebackup --pgdata=/tmp/standby --write-recovery-conf --checkpoint=fast \
+    --create-slot --slot=standby
 exec postgres -D /tmp/standby -p 5433 \
     -c max_standby_streaming_delay=1s -c hot_standby_feedback=on
 """
