@@ -1,6 +1,6 @@
 //! Reads from the server that `just test-postgres` starts.
 
-use std::{env, fs, os::unix::fs::PermissionsExt, process, time::Duration};
+use std::{env, fs, iter, os::unix::fs::PermissionsExt, process, time::Duration};
 
 use arrow::{
     array::{AsArray, RecordBatch},
@@ -12,7 +12,10 @@ use assert_cmd::{Command, cargo};
 use predicates::prelude::*;
 use silk_chiffon_test_support::TestFile;
 use tempfile::TempDir;
-use tokio::time::{sleep, timeout};
+use tokio::{
+    task::{JoinHandle, spawn_blocking},
+    time::{sleep, timeout},
+};
 use tokio_postgres::{Client, Config, NoTls};
 
 fn port() -> u16 {
@@ -52,6 +55,7 @@ fn transform(arguments: &[&str]) -> Vec<RecordBatch> {
     let directory = TempDir::new().unwrap();
     let output = directory.path().join("output.arrow");
     silk_chiffon()
+        .timeout(Duration::from_secs(120))
         .arg("transform")
         .args(arguments)
         .arg("--to")
@@ -67,6 +71,19 @@ fn ids(batches: &[RecordBatch]) -> Vec<i32> {
         .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values())
         .copied()
         .collect()
+}
+
+/// Waits until `condition` is true on the server.
+async fn wait_until(admin: &Client, condition: &str) {
+    let sql = format!("SELECT {condition}");
+    let poll = async {
+        while !admin.query_one(&sql, &[]).await.unwrap().get::<_, bool>(0) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(30), poll)
+        .await
+        .unwrap_or_else(|_| panic!("still false after 30 seconds: {condition}"));
 }
 
 #[tokio::test]
@@ -299,41 +316,213 @@ async fn preserving_the_input_order_keeps_the_page_order_of_a_table() {
 
 #[tokio::test]
 #[ignore = "needs the server from `just test-postgres`"]
-async fn the_connection_limit_of_the_command_can_match_the_one_of_the_role() {
+async fn a_role_that_allows_too_few_connections_can_read_a_large_table() {
     let admin = connect("postgres").await;
     let sql = "
         CREATE SCHEMA role_limit;
         CREATE TABLE role_limit.orders AS SELECT id FROM generate_series(1, 500000) AS id;
         CREATE ROLE one_connection LOGIN PASSWORD 'postgres' CONNECTION LIMIT 1;
         CREATE ROLE two_connections LOGIN PASSWORD 'postgres' CONNECTION LIMIT 2;
-        CREATE ROLE two_more_connections LOGIN PASSWORD 'postgres' CONNECTION LIMIT 2;
         GRANT USAGE ON SCHEMA role_limit TO PUBLIC;
         GRANT SELECT ON role_limit.orders TO PUBLIC;
     ";
     admin.batch_execute(sql).await.unwrap();
-    let table = |role: &str| {
+    let table = |role| {
         let path = "postgres/role_limit/orders";
         format!("postgres://{role}@127.0.0.1:{}/{path}", port())
     };
 
-    for (role, limit) in [("one_connection", "1"), ("two_connections", "2")] {
-        let flag = "--postgres-max-connections";
-        let batches = transform(&["--from", &table(role), flag, limit]);
-        let mut ids = ids(&batches);
-        ids.sort_unstable();
-        assert!(ids.into_iter().eq(1..=500_000), "{role}");
+    for role in ["one_connection", "two_connections"] {
+        let batches = transform(&["--from", &table(role), "--target-partitions", "4"]);
+        assert_orders(&batches, 500_000, 1);
     }
 
+    // both sides of a join need a connection
     let directory = TempDir::new().unwrap();
     silk_chiffon()
-        .args(["transform", "--from", &table("two_more_connections")])
-        .args(["--target-partitions", "4"])
+        .args(["transform", "--from", &table("one_connection")])
+        .args(["--query", SELF_JOIN])
         .arg("--to")
         .arg(directory.path().join("output.arrow"))
         .assert()
         .failure()
-        .stderr(predicate::str::contains("too many connections for role"))
-        .stderr(predicate::str::contains("--postgres-max-connections"));
+        .stderr(predicate::str::contains("too many connections for role"));
+}
+
+const SELF_JOIN: &str = "SELECT a.id FROM data AS a JOIN data AS b ON a.id = b.id";
+
+/// Checks that these are the IDs from 1 to `last`, each `times` times and in any order.
+fn assert_orders(batches: &[RecordBatch], last: i32, times: usize) {
+    let mut ids = ids(batches);
+    ids.sort_unstable();
+    let expected = (1..=last).flat_map(|id| iter::repeat_n(id, times));
+    assert!(ids.into_iter().eq(expected), "the rows are not complete");
+}
+
+/// A command that reads a table of three tasks, each of which waits at its start for an advisory lock.
+struct GatedRead {
+    admin: Client,
+    schema: &'static str,
+    command: JoinHandle<Vec<RecordBatch>>,
+    /// The most connections that the command had at once.
+    most_connections: JoinHandle<usize>,
+}
+
+impl GatedRead {
+    /// Creates the table, locks the gate with `admin`, and starts to read the table `from` times.
+    async fn start(schema: &'static str, from: usize, arguments: &[&str]) -> Self {
+        let admin = connect("postgres").await;
+        // one row on each of 2,500 pages
+        let gate = format!("hashtext('{schema}')");
+        let sql = format!(
+            "
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.orders WITH (fillfactor = 10, autovacuum_enabled = off) AS
+                SELECT id, repeat('x', 500) AS note FROM generate_series(1, 2500) AS id;
+            CREATE POLICY gate ON {schema}.orders USING (
+                CASE
+                    WHEN id % 1000 <> 1 THEN true
+                    WHEN pg_advisory_lock_shared({gate}) IS NOT NULL
+                        THEN pg_advisory_unlock_shared({gate})
+                END
+            );
+            ALTER TABLE {schema}.orders ENABLE ROW LEVEL SECURITY;
+            CREATE ROLE {schema} LOGIN PASSWORD 'postgres';
+            GRANT USAGE ON SCHEMA {schema} TO {schema};
+            GRANT SELECT ON {schema}.orders TO {schema};
+            SELECT pg_advisory_lock({gate});
+            "
+        );
+        admin.batch_execute(&sql).await.unwrap();
+
+        let table = format!(
+            "postgres://{schema}@127.0.0.1:{}/postgres/{schema}/orders",
+            port()
+        );
+        let mut command = vec!["--postgres-enable-row-security".to_owned()];
+        command.extend(["--target-partitions".to_owned(), "4".to_owned()]);
+        for _ in 0..from {
+            command.extend(["--from".to_owned(), table.clone()]);
+        }
+        command.extend(arguments.iter().copied().map(str::to_owned));
+        let command = spawn_blocking(move || {
+            transform(&command.iter().map(String::as_str).collect::<Vec<_>>())
+        });
+
+        let running = command.abort_handle();
+        let watcher = connect("postgres").await;
+        let most_connections = tokio::spawn(async move {
+            let sql = "SELECT pid FROM pg_stat_activity WHERE usename = $1";
+            let mut most = 0;
+            let mut previous = Vec::new();
+            while !running.is_finished() {
+                let rows = watcher.query(sql, &[&schema]).await.unwrap();
+                let pids = rows.iter().map(|row| row.get(0)).collect::<Vec<i32>>();
+                // the server can need a moment to notice that a connection closed
+                let open = pids.iter().filter(|pid| previous.contains(*pid)).count();
+                most = most.max(open);
+                previous = pids;
+                sleep(Duration::from_millis(20)).await;
+            }
+            most
+        });
+        Self {
+            admin,
+            schema,
+            command,
+            most_connections,
+        }
+    }
+
+    /// Waits until `tasks` tasks are at the gate, and returns how many connections the command has.
+    async fn connections_at_the_gate(&self, tasks: usize) -> i64 {
+        let Self { admin, schema, .. } = self;
+        let at_the_gate = format!(
+            "(
+                SELECT count(*) FROM pg_stat_activity
+                WHERE usename = '{schema}' AND wait_event = 'advisory'
+            ) >= {tasks}"
+        );
+        wait_until(admin, &at_the_gate).await;
+        let sql = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+        admin.query_one(sql, &[schema]).await.unwrap().get(0)
+    }
+
+    /// Lets the tasks at the gate continue, but not those that arrive later.
+    async fn open_gate_once(&mut self) {
+        let next = connect("postgres").await;
+        let pid = next.query_one("SELECT pg_backend_pid()", &[]).await;
+        let pid = pid.unwrap().get::<_, i32>(0);
+        let lock = format!("SELECT pg_advisory_lock(hashtext('{}'))", self.schema);
+        let locked = tokio::spawn(async move {
+            next.batch_execute(&lock).await.unwrap();
+            next
+        });
+        // the tasks that arrive after this lock was requested wait for it
+        let is_next = format!("EXISTS (SELECT FROM pg_locks WHERE pid = {pid} AND NOT granted)");
+        wait_until(&self.admin, &is_next).await;
+        self.open_gate().await;
+        let locked = timeout(Duration::from_secs(30), locked).await;
+        self.admin = locked.expect("the tasks did not continue").unwrap();
+    }
+
+    async fn open_gate(&self) {
+        let sql = format!("SELECT pg_advisory_unlock(hashtext('{}'))", self.schema);
+        self.admin.batch_execute(&sql).await.unwrap();
+    }
+
+    /// Opens the gate, and returns the rows and the most connections that the command had at once.
+    async fn finish(self) -> (Vec<RecordBatch>, usize) {
+        self.open_gate().await;
+        let batches = self.command.await.unwrap();
+        (batches, self.most_connections.await.unwrap())
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn two_large_tables_share_the_connection_limit() {
+    let read = GatedRead::start("two_tables", 2, &[]).await;
+    assert_eq!(read.connections_at_the_gate(4).await, 4);
+    let (batches, most_connections) = read.finish().await;
+    assert_orders(&batches, 2500, 2);
+    assert!(most_connections <= 4, "{most_connections}");
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn every_table_gets_a_connection_even_above_the_limit() {
+    let limit = ["--postgres-max-connections", "2"];
+    let read = GatedRead::start("many_tables", 5, &limit).await;
+    assert_eq!(read.connections_at_the_gate(5).await, 5);
+    let (batches, most_connections) = read.finish().await;
+    assert_orders(&batches, 2500, 5);
+    assert!(most_connections <= 5, "{most_connections}");
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn the_second_side_of_a_self_join_uses_the_connections_of_the_first() {
+    let mut read = GatedRead::start("self_join", 1, &["--query", SELF_JOIN]).await;
+    // three connections read the first side, and the second already has one
+    assert_eq!(read.connections_at_the_gate(3).await, 4);
+    read.open_gate_once().await;
+    // three connections read the second side, and the first can still have one
+    assert!(read.connections_at_the_gate(3).await <= 4);
+    let (batches, most_connections) = read.finish().await;
+    assert_orders(&batches, 2500, 1);
+    assert!(most_connections <= 4, "{most_connections}");
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn a_self_join_with_a_limit_of_one_uses_two_connections() {
+    let arguments = ["--query", SELF_JOIN, "--postgres-max-connections", "1"];
+    let read = GatedRead::start("narrow_join", 1, &arguments).await;
+    assert_eq!(read.connections_at_the_gate(1).await, 2);
+    let (batches, most_connections) = read.finish().await;
+    assert_orders(&batches, 2500, 1);
+    assert!(most_connections <= 2, "{most_connections}");
 }
 
 #[tokio::test]
@@ -364,22 +553,10 @@ async fn one_query_reads_every_database() {
 #[ignore = "needs the server from `just test-postgres`"]
 async fn a_query_stops_when_the_command_is_killed() {
     let admin = connect("postgres").await;
-    let wait_until_active = async |expected: bool| {
-        let sql = "
-            SELECT EXISTS (
-                SELECT FROM pg_stat_activity
-                WHERE application_name = 'killed' AND state = 'active' AND wait_event = 'PgSleep'
-            )
-        ";
-        let poll = async {
-            while admin.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) != expected {
-                sleep(Duration::from_millis(50)).await;
-            }
-        };
-        timeout(Duration::from_secs(30), poll)
-            .await
-            .unwrap_or_else(|_| panic!("after 30 seconds, active is still {}", !expected));
-    };
+    let is_sleeping = "EXISTS (
+        SELECT FROM pg_stat_activity
+        WHERE application_name = 'killed' AND state = 'active' AND wait_event = 'PgSleep'
+    )";
 
     let directory = TempDir::new().unwrap();
     let mut command = process::Command::new(cargo::cargo_bin!("silk-chiffon"))
@@ -392,10 +569,10 @@ async fn a_query_stops_when_the_command_is_killed() {
         .arg(directory.path().join("output.arrow"))
         .spawn()
         .unwrap();
-    wait_until_active(true).await;
+    wait_until(&admin, is_sleeping).await;
     command.kill().unwrap();
     command.wait().unwrap();
-    wait_until_active(false).await;
+    wait_until(&admin, &format!("NOT {is_sleeping}")).await;
 }
 
 #[tokio::test]

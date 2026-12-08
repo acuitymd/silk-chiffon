@@ -24,7 +24,7 @@ rustls = "^0.23.46"
 rustls-platform-verifier = "^0.7.1"
 silk-chiffon-core = { path = "../silk-chiffon-core" }
 thiserror.workspace = true
-tokio = { version = "^1.54.1", features = ["net", "rt", "time"] }
+tokio = { version = "^1.54.1", features = ["net", "rt", "sync", "time"] }
 tokio-postgres = "^0.7.19"
 tokio-postgres-rustls = { version = "^0.14.0", features = ["aws-lc-rs"] }
 url.workspace = true

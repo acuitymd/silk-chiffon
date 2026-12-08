@@ -147,7 +147,7 @@ Parameters and environment variables have the same names as in `psql`. A value i
 
 For a Unix socket, percent-encode its directory and use it as the host: `postgres://reader@%2Fvar%2Frun%2Fpostgresql/sales/public/orders`.
 
-**Passwords.** Each line of a password file is `host:port:database:user:password`, where `*` matches any value. A file that others can access is ignored with a warning, so run `chmod 600` on it. A short-lived token can be the password. It has to be valid only when the command starts, because every connection opens before the first row is read. Client certificates, Kerberos, and service files are not supported.
+**Passwords.** Each line of a password file is `host:port:database:user:password`, where `*` matches any value. A file that others can access is ignored with a warning, so run `chmod 600` on it. A short-lived token can be the password. It has to be valid when a connection opens, which can be late in the command, for example when the second side of a join is read. With `--postgres-max-connections 1`, every connection opens before the first row is read. Client certificates, Kerberos, and service files are not supported.
 
 **TLS.** `verify-full` checks that the certificate comes from a trusted authority and contains the host name from the URL. If the server has a private authority, pass that authority's certificate:
 
@@ -204,7 +204,7 @@ It also applies `OR` and `NOT` if it can apply every part of them. The condition
 To see where a filter ran, add `--explain-analyze`. The `PostgresReadExec` line has the number of filters that Postgres applied. A `FilterExec` above it has the conditions that silk-chiffon applied:
 
 ```text
-PostgresReadExec: connections=4, tasks=8, filters=2, projection=[id, total], metrics=[]
+PostgresReadExec: max_connections=4, tasks=8, filters=2, projection=[id, total], metrics=[]
 ```
 
 **Views and queries.** Filters from `--query` never run in Postgres for a view or a `--postgres-query`, because they could make a working query fail. For example, a view can cast text to a number and have a `WHERE` that leaves out the rows where the cast would fail. With another filter on the number, Postgres can run the cast on those rows too. Filters never run in Postgres for a foreign table or a partitioned table with a foreign partition either, because the other server can compare values differently.
@@ -289,7 +289,7 @@ Replace the value in `--postgres-query`, as in `nullif(price, 'NaN') AS price`, 
 
 #### Connections and row order
 
-A table or materialized view is split into ranges of 1,000 pages, usually about 8 MB each. Several connections read the ranges at the same time. Their number is the smallest of these:
+A table or materialized view is split into ranges of 1,000 pages, usually about 8 MB each. Several connections read the ranges at the same time. One table uses at most the smallest of these numbers:
 
 - `--postgres-max-connections`, which is 4 by default
 - `--target-partitions`
@@ -303,7 +303,9 @@ These are not split, and one connection reads them:
 - a table with a `--query` filter for which Postgres uses an index
 - every table on a server older than Postgres 14
 
-The limit applies each time a table is read. A `--query` that joins `data` with itself can use twice as many connections, and so can a command with two tables.
+`--postgres-max-connections` is a limit for the whole command, with all of its tables and servers. Every `--from` gets one connection, even if that exceeds the limit. If `--query` reads `data` more than once, for example to join it with itself, every `--from` gets one for each time. A command with ten tables therefore uses ten connections, and with the default limit it usually reads each table with one.
+
+The other connections open when the command starts to read a table and the limit has room for them. They close when no range is left, so the second side of a join can use those of the first. A table does not get more of them later, when the command has finished reading the others. If the server refuses one of them because it has too many connections, or if another session is waiting to change the table, the command continues without it.
 
 Rows arrive in no particular order. Use `--sort-by` to define one, or `--preserve-input-order` to read with one connection and keep the order of the source:
 
@@ -323,7 +325,7 @@ The snapshot does not cover every change to the tables themselves. These cases a
 - **Missing rows:** the query or view calls a function, and the table that the function reads is replaced while the read is starting, for example with `TRUNCATE` and `INSERT`.
 - **Additional rows:** another session attaches a partition or adds an inheritance child during the command.
 
-The transaction stays open until the command ends, which includes sorting and writing the output. In that time:
+The transaction can stay open until the command ends, which includes sorting and writing the output. While it is open:
 
 - `VACUUM` cannot remove rows in this database that other sessions delete or update.
 - `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and `VACUUM FULL` wait if the command reads their table. New queries on the table then wait behind them.
@@ -336,7 +338,7 @@ A read cannot resume. If the connection closes or the server cancels a statement
 The timeouts of the server and the role apply:
 
 - `statement_timeout` limits each range of a split table. For a `--postgres-query` or a table that is not split, it limits the whole read.
-- `idle_in_transaction_session_timeout` can close a connection that has not started to read, for example while the other side of a join is read.
+- `idle_in_transaction_session_timeout` can close a connection that is not reading, for example while the other side of a join is read.
 
 Use `options` to change them for one command:
 

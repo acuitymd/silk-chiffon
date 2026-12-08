@@ -2,14 +2,13 @@
 
 use std::{
     fmt,
-    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
@@ -19,29 +18,23 @@ use datafusion::{
     logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
-use futures::future::try_join_all;
-use postgres_protocol::escape::escape_literal;
-use tokio_postgres::{SimpleQueryMessage, error::SqlState};
+use tokio_postgres::SimpleQueryMessage;
 
 use crate::{
     describe::{DescribedSource, describe},
     execution::{PostgresReadExec, external_error},
+    limit::ConnectionLimit,
     pushdown::condition,
     reference::PostgresReference,
     session::Session,
+    snapshot::{SourceSnapshot, prepare_to_read},
     tasks::Tasks,
 };
 
-/// A table or query, and the connection that described it.
+/// A table or query.
 pub(crate) struct PostgresTable {
-    reference: PostgresReference,
-    password: Option<Vec<u8>>,
-    enable_row_security: bool,
-    max_connections: NonZeroUsize,
     source: DescribedSource,
-    /// Its transaction stays open until this is dropped, which keeps its snapshot and locks for every
-    /// scan.
-    first_session: Arc<Session>,
+    snapshot: Arc<SourceSnapshot>,
     first_session_has_a_scan: AtomicBool,
 }
 
@@ -51,17 +44,14 @@ impl PostgresTable {
         reference: PostgresReference,
         password: Option<Vec<u8>>,
         enable_row_security: bool,
-        max_connections: NonZeroUsize,
+        limit: ConnectionLimit,
     ) -> Result<Self> {
-        let session = Session::open(&reference, password.as_deref(), enable_row_security).await?;
-        let source = describe(&session, &reference.source).await?;
+        let snapshot =
+            SourceSnapshot::open(reference, password, enable_row_security, limit).await?;
+        let source = describe(&snapshot.first_session, &snapshot.reference.source).await?;
         Ok(Self {
-            reference,
-            password,
-            enable_row_security,
-            max_connections,
             source,
-            first_session: Arc::new(session),
+            snapshot: Arc::new(snapshot),
             first_session_has_a_scan: AtomicBool::new(false),
         })
     }
@@ -71,7 +61,8 @@ impl PostgresTable {
     /// If Postgres would use an index to find the rows that meet `conditions`, one statement reads them.
     /// Every page range would otherwise search the index for all of them.
     async fn tasks(&self, columns: &[usize], conditions: &[String]) -> Result<Tasks> {
-        let tasks = Tasks::plan(&self.reference.source, &self.source, columns, conditions);
+        let source = &self.snapshot.reference.source;
+        let tasks = Tasks::plan(source, &self.source, columns, conditions);
         if tasks.count() > 1 && !conditions.is_empty() {
             let whole = tasks.whole();
             if !self.scans_sequentially(&whole).await? {
@@ -84,10 +75,9 @@ impl PostgresTable {
     /// Returns whether Postgres would read all pages of the table for `select`.
     async fn scans_sequentially(&self, select: &str) -> Result<bool> {
         let explain = format!("EXPLAIN (FORMAT JSON) {select}");
-        let explain = self.first_session.client.simple_query(&explain);
-        let messages = self
-            .first_session
-            .run(explain)
+        let session = &self.snapshot.first_session;
+        let messages = session
+            .run(session.client.simple_query(&explain))
             .await
             .context("cannot plan the read from Postgres")?;
         // A parallel scan has the same type, below a Gather node. A literal in the plan cannot contain
@@ -99,87 +89,17 @@ impl PostgresTable {
         }))
     }
 
-    /// Returns up to `count` sessions that read the same snapshot and have locked what `tasks` read.
+    /// Returns the session of the first partition.
     ///
-    /// There can be fewer, because a connection that cannot lock the source in time is left out.
-    async fn sessions(&self, tasks: &Tasks, count: usize) -> Result<Vec<Arc<Session>>> {
-        let mut sessions = Vec::with_capacity(count);
+    /// Every scan gets one before anything is read, so that no scan has to wait for another one.
+    async fn session(&self, tasks: &Tasks) -> Result<Arc<Session>> {
         // a connection runs one COPY at a time, and a plan can read its scans in any order
-        if !self.first_session_has_a_scan.swap(true, Ordering::Relaxed) {
-            sessions.push(Arc::clone(&self.first_session));
+        if self.first_session_has_a_scan.swap(true, Ordering::Relaxed) {
+            return Ok(Arc::new(self.snapshot.open_needed(tasks).await?));
         }
-        if sessions.len() < count {
-            let snapshot = self.export_snapshot().await?;
-            let first_task = tasks.sql(0);
-            let others =
-                (sessions.len()..count).map(|_| self.open_another_session(&snapshot, &first_task));
-            let others = try_join_all(others).await?;
-            sessions.extend(others.into_iter().flatten().map(Arc::new));
-        }
-        if sessions.is_empty() {
-            bail!(
-                "cannot read the Postgres source twice, because another session is waiting to change it, for example with TRUNCATE or ALTER TABLE; run the command again after that change"
-            );
-        }
-        if matches!(tasks, Tasks::PageRanges { .. }) {
-            // Postgres 19 can use several processes to scan a range, which mixes up its rows
-            let setting = "SET LOCAL max_parallel_workers_per_gather = 0";
-            let set = sessions
-                .iter()
-                .map(|session| session.run(session.client.batch_execute(setting)));
-            try_join_all(set).await?;
-        }
-        Ok(sessions)
-    }
-
-    /// Returns an ID that other sessions can import to read the snapshot of the first one.
-    async fn export_snapshot(&self) -> Result<String> {
-        let export = self
-            .first_session
-            .client
-            .query_one("SELECT pg_export_snapshot()", &[]);
-        let row = self
-            .first_session
-            .run(export)
-            .await
-            .context("cannot export the Postgres snapshot")?;
-        Ok(row.get(0))
-    }
-
-    /// Opens a session that reads `snapshot`, and locks what `task` reads.
-    ///
-    /// Returns `None` if it cannot lock the source in time, because someone else waits to change it.
-    async fn open_another_session(&self, snapshot: &str, task: &str) -> Result<Option<Session>> {
-        let session = Session::open(
-            &self.reference,
-            self.password.as_deref(),
-            self.enable_row_security,
-        )
-        .await
-        .context("cannot open another connection; --postgres-max-connections limits how many are used to read one table")?;
-        let import = format!(
-            "SET TRANSACTION SNAPSHOT {}; SET LOCAL lock_timeout = '2s'",
-            escape_literal(snapshot)
-        );
-        session
-            .run(session.client.batch_execute(&import))
-            .await
-            .context("cannot import the Postgres snapshot")?;
-
-        // A change that waits for the first session's lock also blocks this one. The first session
-        // keeps its lock until the read ends, so without a limit both would wait forever.
-        let explain = format!("EXPLAIN {task}");
-        let explain = session.client.execute_typed(&explain, &[]);
-        if let Err(error) = session.run(explain).await {
-            let cause = error.downcast_ref::<tokio_postgres::Error>();
-            if cause.and_then(|cause| cause.code()) == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                return Ok(None);
-            }
-            return Err(error.context("cannot lock the Postgres source"));
-        }
-        let reset = "SET LOCAL lock_timeout TO DEFAULT";
-        session.run(session.client.batch_execute(reset)).await?;
-        Ok(Some(session))
+        let session = &self.snapshot.first_session;
+        prepare_to_read(session, tasks).await?;
+        Ok(Arc::clone(session))
     }
 }
 
@@ -215,17 +135,20 @@ impl TableProvider for PostgresTable {
             .map_err(external_error)?;
         let partitions = tasks
             .count()
-            .min(self.max_connections.get())
+            .min(self.snapshot.limit.max())
             .min(state.config().target_partitions());
-        let sessions = self
-            .sessions(&tasks, partitions)
-            .await
-            .map_err(external_error)?;
+        let session = self.session(&tasks).await.map_err(external_error)?;
+        if partitions > 1 {
+            // the other partitions connect when the first session can already be reading
+            self.snapshot.export().await.map_err(external_error)?;
+        }
         let types = columns
             .iter()
             .map(|index| self.source.types[*index].clone());
         Ok(Arc::new(PostgresReadExec::new(
-            sessions,
+            session,
+            Arc::clone(&self.snapshot),
+            partitions,
             tasks,
             project_schema(&self.source.schema, projection)?,
             types.collect(),
@@ -252,14 +175,14 @@ impl fmt::Debug for PostgresTable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PostgresTable")
-            .field("reference", &self.reference)
+            .field("reference", &self.snapshot.reference)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{num::NonZeroUsize, time::Duration};
 
     use arrow::{
         array::{AsArray, RecordBatch},
@@ -275,7 +198,7 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
     use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::IndexedRandom};
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
         net::{TcpListener, TcpStream},
         task::JoinHandle,
         time::{sleep, timeout},
@@ -285,12 +208,15 @@ mod tests {
     use super::*;
     use crate::{
         execution::BATCH_BYTES,
+        tasks::TaskQueue,
         test_postgres::{
             PASSWORD, connect, connect_to_standby, create_schema, reference, standby_port,
         },
     };
 
-    const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+    fn limit(max: usize) -> ConnectionLimit {
+        ConnectionLimit::new(NonZeroUsize::new(max).unwrap())
+    }
 
     async fn open(suffix: &str, query: Option<&str>) -> Result<PostgresTable> {
         open_as("postgres", suffix, query).await
@@ -302,7 +228,22 @@ mod tests {
 
     async fn open_reference(reference: PostgresReference) -> Result<PostgresTable> {
         let password = Some(PASSWORD.to_vec());
-        PostgresTable::open(reference, password, false, MAX_CONNECTIONS).await
+        PostgresTable::open(reference, password, false, limit(4)).await
+    }
+
+    /// Opens the `orders` of `schema`. Its connections have the name of the schema.
+    async fn open_orders(schema: &str, limit: &ConnectionLimit) -> PostgresTable {
+        let suffix = format!("/{schema}/orders?options=-c%20application_name%3D{schema}");
+        let reference = reference("postgres", "127.0.0.1", &suffix, None);
+        let password = Some(PASSWORD.to_vec());
+        PostgresTable::open(reference, password, false, limit.clone())
+            .await
+            .unwrap()
+    }
+
+    /// Returns a subquery that counts the connections with the name `application`.
+    fn connections(application: &str) -> String {
+        format!("(SELECT count(*) FROM pg_stat_activity WHERE application_name = '{application}')")
     }
 
     /// Plans `sql`, in which `data` is the table, as it is in `--query`.
@@ -569,15 +510,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
-    async fn another_session_keeps_the_lock_timeout_of_the_url() {
-        let options = "?options=-c%20lock_timeout%3D7s";
-        let table = open(options, Some("SELECT 1 AS id")).await.unwrap();
-        let snapshot = table.export_snapshot().await.unwrap();
-        let session = table.open_another_session(&snapshot, "SELECT 1").await;
-        let session = session.unwrap().unwrap();
-        let sql = "SHOW lock_timeout";
-        let row = session.client.query_one(sql, &[]).await.unwrap();
-        assert_eq!(row.get::<_, &str>(0), "7s");
+    async fn another_session_has_the_settings_that_it_needs() {
+        let admin = create_schema("other_settings").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+        // the URL's timeout replaces the one that the session had while it locked the table
+        let suffix = "/other_settings/orders?options=-c%20lock_timeout%3D7s";
+        let table = open(suffix, None).await.unwrap();
+        let queue = TaskQueue::new(tasks(&table));
+        let session = table.snapshot.open_extra(&queue).await.unwrap().unwrap();
+        for (setting, expected) in [
+            ("lock_timeout", "7s"),
+            ("max_parallel_workers_per_gather", "0"),
+        ] {
+            let sql = format!("SHOW {setting}");
+            let row = session.client.query_one(&sql, &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), expected, "{setting}");
+        }
     }
 
     #[tokio::test]
@@ -619,7 +567,8 @@ mod tests {
     /// Returns the tasks that read every column and row of `table`.
     fn tasks(table: &PostgresTable) -> Tasks {
         let columns = (0..table.source.types.len()).collect::<Vec<_>>();
-        Tasks::plan(&table.reference.source, &table.source, &columns, &[])
+        let source = &table.snapshot.reference.source;
+        Tasks::plan(source, &table.source, &columns, &[])
     }
 
     /// Plans to read every column of `table`.
@@ -639,6 +588,40 @@ mod tests {
     async fn collect(plan: Arc<dyn ExecutionPlan>, context: &SessionContext) -> Vec<RecordBatch> {
         let batches = execute_stream(plan, context.task_ctx()).unwrap();
         batches.try_collect().await.unwrap()
+    }
+
+    async fn next_batch(stream: &mut SendableRecordBatchStream) -> Option<RecordBatch> {
+        timeout(Duration::from_secs(30), stream.try_next())
+            .await
+            .expect("no batch after 30 seconds")
+            .unwrap()
+    }
+
+    /// Reads the first batch of every partition, starting with the last one.
+    ///
+    /// If a batch is smaller than a task, every partition is then in the middle of its own task.
+    async fn start_partitions(
+        plan: &Arc<dyn ExecutionPlan>,
+        context: &SessionContext,
+    ) -> (Vec<SendableRecordBatchStream>, Vec<RecordBatch>) {
+        let mut streams = (0..plan.output_partitioning().partition_count())
+            .map(|partition| plan.execute(partition, context.task_ctx()).unwrap())
+            .collect::<Vec<_>>();
+        let mut batches = Vec::new();
+        for stream in streams.iter_mut().rev() {
+            let batch = next_batch(stream).await;
+            batches.push(batch.expect("a partition has no rows"));
+        }
+        (streams, batches)
+    }
+
+    /// Adds the remaining rows of every stream to `batches`.
+    async fn finish(streams: &mut [SendableRecordBatchStream], batches: &mut Vec<RecordBatch>) {
+        for stream in streams {
+            while let Some(batch) = next_batch(stream).await {
+                batches.push(batch);
+            }
+        }
     }
 
     /// Checks that these are the rows of `THREE_TASKS`, in any order.
@@ -668,21 +651,24 @@ mod tests {
         admin.batch_execute(THREE_TASKS).await.unwrap();
 
         let table = open("/split_snapshot/orders", None).await.unwrap();
-        let before_the_others_connect = "
+        let before_the_scan = "
             INSERT INTO orders SELECT id, 'new' FROM generate_series(2501, 5000) AS id;
             UPDATE orders SET note = 'changed' WHERE id % 3 = 0;
             DELETE FROM orders WHERE id % 3 = 1;
         ";
+        admin.batch_execute(before_the_scan).await.unwrap();
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+        assert_eq!(plan.output_partitioning().partition_count(), 3);
+        let before_the_others_connect = "UPDATE orders SET note = 'changed again', id = -id";
         admin
             .batch_execute(before_the_others_connect)
             .await
             .unwrap();
-        let (plan, context) = plan_all(table, partitions(8)).await;
-        assert_eq!(plan.output_partitioning().partition_count(), 3);
-        let before_they_read = "UPDATE orders SET note = 'changed again', id = -id";
-        admin.batch_execute(before_they_read).await.unwrap();
 
-        assert_all_orders(&collect(plan, &context).await);
+        let (mut streams, mut batches) = start_partitions(&plan, &context).await;
+        admin.batch_execute("DELETE FROM orders").await.unwrap();
+        finish(&mut streams, &mut batches).await;
+        assert_all_orders(&batches);
     }
 
     /// Opens the `orders` of `schema` on the standby.
@@ -719,9 +705,11 @@ mod tests {
             DELETE FROM orders WHERE id % 3 = 1;
         ";
         change_standby(&admin, &standby, changes).await;
-        let (plan, context) = plan_all(table, partitions(8)).await;
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
         assert_eq!(plan.output_partitioning().partition_count(), 3);
-        assert_all_orders(&collect(plan, &context).await);
+        let (mut streams, mut batches) = start_partitions(&plan, &context).await;
+        finish(&mut streams, &mut batches).await;
+        assert_all_orders(&batches);
     }
 
     #[tokio::test]
@@ -785,19 +773,215 @@ mod tests {
             let case = format!("{table}_{max_connections}_{target_partitions}");
             let suffix = format!("/connections/{table}?options=-c%20application_name%3D{case}");
             let reference = reference("postgres", "127.0.0.1", &suffix, None);
-            let limit = NonZeroUsize::new(max_connections).unwrap();
+            let limit = limit(max_connections);
             let table = PostgresTable::open(reference, Some(PASSWORD.to_vec()), false, limit)
                 .await
                 .unwrap();
-            let (plan, _context) = plan_all(table, partitions(target_partitions)).await;
+            let config = partitions(target_partitions).with_batch_size(100);
+            let (plan, context) = plan_all(table, config).await;
             let partitions = plan.output_partitioning().partition_count();
             assert_eq!(partitions, expected, "{case}");
+            let has_connections = |count| format!("{} = {count}", connections(&case));
+            // the others connect when their partitions start
+            wait_until(&admin, &has_connections(1)).await;
 
-            let sql = "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1";
-            let connections = admin.query_one(sql, &[&case]).await.unwrap();
-            let connections = connections.get::<_, i64>(0);
-            assert_eq!(usize::try_from(connections).unwrap(), expected, "{case}");
+            let (mut streams, mut batches) = start_partitions(&plan, &context).await;
+            wait_until(&admin, &has_connections(expected)).await;
+
+            // they close when no task is left
+            finish(&mut streams, &mut batches).await;
+            wait_until(&admin, &has_connections(1)).await;
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn the_connection_of_a_partition_is_closed_when_it_returns_its_last_row() {
+        let admin = create_schema("last_row").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        let limit = limit(2);
+        let table = open_orders("last_row", &limit).await;
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+        let mut stream = plan.execute(1, context.task_ctx()).unwrap();
+        let mut rows = 0;
+        while rows < 2500 {
+            rows += next_batch(&mut stream).await.unwrap().num_rows();
+        }
+        // nothing asked the stream whether there is another batch
+        assert!(limit.add_extra().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_that_gets_no_connection_is_empty() {
+        let admin = create_schema("no_room").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        let limit = limit(3);
+        let table = open_orders("no_room", &limit).await;
+        let (plan, context) = plan_all(table, partitions(8)).await;
+        assert_eq!(plan.output_partitioning().partition_count(), 3);
+        let _other_reads = [limit.add_needed(), limit.add_needed()];
+
+        for partition in [1, 2] {
+            let mut stream = plan.execute(partition, context.task_ctx()).unwrap();
+            assert!(next_batch(&mut stream).await.is_none(), "{partition}");
+        }
+        let mut first = [plan.execute(0, context.task_ctx()).unwrap()];
+        let mut batches = Vec::new();
+        finish(&mut first, &mut batches).await;
+        assert_all_orders(&batches);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_read_uses_the_connections_that_another_one_gave_back() {
+        let admin = create_schema("given_back").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        let table = open_orders("given_back", &limit(4)).await;
+        let context = SessionContext::new_with_config(partitions(8).with_batch_size(100));
+        let sql = "SELECT * FROM data";
+        plan(&context, table, sql).await.unwrap();
+        let (first, _) = physical_plan(&context, sql).await;
+        let (second, _) = physical_plan(&context, sql).await;
+        context.deregister_table("data").unwrap();
+        let has_connections = |count| format!("{} = {count}", connections("given_back"));
+        wait_until(&admin, &has_connections(2)).await;
+
+        // the second plan still needs the first connection, which is part of the first plan
+        for plan in [first, second] {
+            let (mut streams, mut batches) = start_partitions(&plan, &context).await;
+            wait_until(&admin, &has_connections(4)).await;
+            finish(&mut streams, &mut batches).await;
+            assert_all_orders(&batches);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_can_connect_after_the_first_one_and_the_table_are_gone() {
+        for (schema, first_task_starts, first_id) in
+            [("first_unused", false, 1), ("first_stopped", true, 1001)]
+        {
+            let admin = create_schema(schema).await;
+            admin.batch_execute(THREE_TASKS).await.unwrap();
+            let table = open_orders(schema, &limit(4)).await;
+            let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+            let mut first = plan.execute(0, context.task_ctx()).unwrap();
+            let mut others =
+                [1, 2].map(|partition| plan.execute(partition, context.task_ctx()).unwrap());
+            if first_task_starts {
+                next_batch(&mut first).await.unwrap();
+            }
+            drop((plan, context, first));
+            wait_until(&admin, &format!("NOT {}", is_active(schema))).await;
+
+            let changes = "UPDATE orders SET note = 'changed', id = -id";
+            admin.batch_execute(changes).await.unwrap();
+            let mut batches = Vec::new();
+            finish(&mut others, &mut batches).await;
+            let expected = (first_id..=2500).collect::<Vec<_>>();
+            assert!(sorted_ids(&batches) == expected, "{schema}");
+        }
+    }
+
+    /// Plans to read the `orders` of `schema` with two partitions, through a proxy that forwards only the
+    /// first connection.
+    ///
+    /// Returns the plan, its context, and the listener that gets the second connection.
+    async fn plan_through_proxy(
+        schema: &str,
+        limit: &ConnectionLimit,
+    ) -> (Arc<dyn ExecutionPlan>, SessionContext, TcpListener) {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = format!("/{schema}/orders");
+        let mut reference = reference("postgres", "127.0.0.1", &path, None);
+        let server_port = reference.port;
+        reference.port = proxy.local_addr().unwrap().port();
+        let forward_first = async {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", server_port)).await;
+            let mut server = server.unwrap();
+            tokio::spawn(async move { copy_bidirectional(&mut client, &mut server).await });
+        };
+        let password = Some(PASSWORD.to_vec());
+        let table = PostgresTable::open(reference, password, false, limit.clone());
+        let (table, ()) = tokio::join!(table, forward_first);
+        let plan = plan_all(table.unwrap(), partitions(2));
+        let plan = timeout(Duration::from_secs(30), plan).await;
+        let (plan, context) = plan.expect("the plan needs a second connection");
+        (plan, context, proxy)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_dropped_stream_gives_its_connection_back() {
+        let admin = create_schema("dropped").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+        let limit = limit(2);
+
+        // while it reads
+        let table = open_orders("dropped", &limit).await;
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+        let mut stream = plan.execute(1, context.task_ctx()).unwrap();
+        next_batch(&mut stream).await.unwrap();
+        drop(stream);
+        // the connection counts until the server ended the COPY
+        assert!(limit.add_extra().is_none());
+        let has_connections = |count| format!("{} = {count}", connections("dropped"));
+        wait_until(&admin, &has_connections(1)).await;
+        assert!(limit.add_extra().is_some());
+        drop((plan, context));
+        wait_until(&admin, &has_connections(0)).await;
+
+        // while it connects
+        let (plan, context, proxy) = plan_through_proxy("dropped", &limit).await;
+        let mut stream = plan.execute(1, context.task_ctx()).unwrap();
+        let (mut connection, _) = tokio::select! {
+            _ = next_batch(&mut stream) => panic!("the partition did not connect"),
+            connection = proxy.accept() => connection.unwrap(),
+        };
+        assert!(limit.add_extra().is_none());
+        drop(stream);
+        assert!(limit.add_extra().is_some());
+        let mut sent = Vec::new();
+        timeout(Duration::from_secs(30), connection.read_to_end(&mut sent))
+            .await
+            .expect("the connection is still open")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_without_a_task_does_not_connect() {
+        let admin = create_schema("no_task").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        let (plan, context, _proxy) = plan_through_proxy("no_task", &limit(2)).await;
+        let mut streams =
+            [0, 1].map(|partition| plan.execute(partition, context.task_ctx()).unwrap());
+        // the first partition reads everything, and a connection of the second would get no answer
+        let mut batches = Vec::new();
+        finish(&mut streams, &mut batches).await;
+        assert_all_orders(&batches);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_whose_connection_fails_is_an_error() {
+        let admin = create_schema("no_connection").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        let (plan, context, proxy) = plan_through_proxy("no_connection", &limit(2)).await;
+        let mut stream = plan.execute(1, context.task_ctx()).unwrap();
+        let close_next = async { drop(proxy.accept().await.unwrap()) };
+        let read = async { tokio::join!(stream.next(), close_next) };
+        let read = timeout(Duration::from_secs(30), read).await;
+        let (batch, ()) = read.expect("the read does not end");
+        let error = message(batch.unwrap().unwrap_err());
+        assert!(error.contains("cannot connect to Postgres"), "{error}");
     }
 
     #[tokio::test]
@@ -864,19 +1048,29 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_change_that_waits_for_the_first_connection_does_not_block_the_read() {
-        let admin = create_schema("split_change").await;
-        admin.batch_execute(THREE_TASKS).await.unwrap();
-        let table = open("/split_change/orders", None).await.unwrap();
-        assert_eq!(tasks(&table).count(), 3);
-        let truncate = change_that_waits(&admin, "split_change", "TRUNCATE orders").await;
+        for (schema, plan_first) in [("change_then_plan", false), ("plan_then_change", true)] {
+            let admin = create_schema(schema).await;
+            admin.batch_execute(THREE_TASKS).await.unwrap();
+            let table = open_orders(schema, &limit(4)).await;
+            assert_eq!(tasks(&table).count(), 3);
 
-        let read = timeout(Duration::from_secs(30), read(table, "SELECT * FROM data"));
-        let batches = read.await.expect("the read does not end").unwrap();
-        assert_all_orders(&batches);
-        timeout(Duration::from_secs(30), truncate)
-            .await
-            .expect("the finished read still has its lock")
-            .unwrap();
+            let truncate = change_that_waits(&admin, schema, "TRUNCATE orders");
+            let plan = plan_all(table, partitions(8));
+            let (truncate, (plan, context)) = if plan_first {
+                let plan = plan.await;
+                (truncate.await, plan)
+            } else {
+                (truncate.await, plan.await)
+            };
+            let read = timeout(Duration::from_secs(30), collect(plan, &context));
+            let batches = read.await.expect("the read does not end");
+            assert_all_orders(&batches);
+            drop(context);
+            timeout(Duration::from_secs(30), truncate)
+                .await
+                .expect("the finished read still has its lock")
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -910,10 +1104,11 @@ mod tests {
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_snapshot_that_cannot_be_imported_is_an_error() {
         let table = open("", Some("SELECT 1 AS id")).await.unwrap();
+        let snapshot = &table.snapshot;
         // the server deletes an exported snapshot when the transaction that exported it ends
-        let snapshot = table.export_snapshot().await.unwrap();
-        table.first_session.begin_again().await.unwrap();
-        let session = table.open_another_session(&snapshot, "SELECT 1").await;
+        snapshot.export().await.unwrap();
+        snapshot.first_session.begin_again().await.unwrap();
+        let session = snapshot.open_extra(&TaskQueue::new(tasks(&table))).await;
         let error = message(session.err().unwrap());
         assert!(
             error.contains("cannot import the Postgres snapshot"),
@@ -964,7 +1159,7 @@ mod tests {
         let suffix = "/one_error/orders?options=-c%20application_name%3Done_error";
         let reference = reference("one_error_reader", "127.0.0.1", suffix, None);
         let password = Some(PASSWORD.to_vec());
-        let table = PostgresTable::open(reference, password, true, MAX_CONNECTIONS)
+        let table = PostgresTable::open(reference, password, true, limit(4))
             .await
             .unwrap();
         let (plan, context) = plan_all(table, partitions(8)).await;

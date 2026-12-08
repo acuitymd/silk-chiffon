@@ -252,19 +252,19 @@ mod tests {
     use super::*;
     use crate::{
         decode::{BatchBuilder, BatchLimits},
-        test_postgres::{PASSWORD, create_schema, reference},
+        test_postgres::{PASSWORD, create_schema, reference, uncounted},
     };
 
     async fn describe_table(schema: &str, table: &str) -> Result<DescribedSource> {
         let path = format!("/{schema}/{table}");
         let reference = reference("postgres", "127.0.0.1", &path, None);
-        let session = Session::open(&reference, Some(PASSWORD), false).await?;
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted()).await?;
         describe(&session, &reference.source).await
     }
 
     async fn describe_query(query: &str) -> Result<DescribedSource> {
         let reference = reference("postgres", "127.0.0.1", "", Some(query));
-        let session = Session::open(&reference, Some(PASSWORD), false).await?;
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted()).await?;
         describe(&session, &reference.source).await
     }
 
@@ -397,7 +397,7 @@ mod tests {
         ] {
             let path = format!("/facts/{table}");
             let reference = reference("facts_reader", "127.0.0.1", &path, None);
-            let session = Session::open(&reference, Some(PASSWORD), false)
+            let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
                 .await
                 .unwrap();
             let described = describe(&session, &reference.source).await.unwrap();
@@ -454,7 +454,7 @@ mod tests {
         admin.batch_execute(sql).await.unwrap();
 
         let reference = reference("postgres", "127.0.0.1", "/locking/orders", None);
-        let session = Session::open(&reference, Some(PASSWORD), false)
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
             .await
             .unwrap();
         describe(&session, &reference.source).await.unwrap();
@@ -491,7 +491,7 @@ mod tests {
                 )
             };
             let reference = reference("postgres", "127.0.0.1", &path, query.as_deref());
-            let session = Session::open(&reference, Some(PASSWORD), false)
+            let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
                 .await
                 .unwrap();
             let commit_when_the_session_waits = async {
@@ -610,7 +610,7 @@ mod tests {
         let admin = create_schema("inserted").await;
         admin.batch_execute(ORDERS).await.unwrap();
         let reference = reference("postgres", "127.0.0.1", "/inserted/orders", None);
-        let session = Session::open(&reference, Some(PASSWORD), false)
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
             .await
             .unwrap();
 
@@ -651,14 +651,14 @@ mod tests {
         for (path, query) in [("/policies/orders", None), ("", query)] {
             let reference = reference("policies_reader", "127.0.0.1", path, query);
 
-            let session = Session::open(&reference, Some(PASSWORD), false)
+            let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
                 .await
                 .unwrap();
             let error = describe(&session, &reference.source).await.err().unwrap();
             let error = format!("{error:#}");
             assert!(error.contains("row-level security policy"), "{error}");
 
-            let session = Session::open(&reference, Some(PASSWORD), true)
+            let session = Session::open(&reference, Some(PASSWORD), true, uncounted())
                 .await
                 .unwrap();
             describe(&session, &reference.source).await.unwrap();

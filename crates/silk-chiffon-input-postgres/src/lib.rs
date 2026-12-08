@@ -8,11 +8,13 @@ mod copy_stream;
 mod decode;
 mod describe;
 mod execution;
+mod limit;
 mod password;
 mod provider;
 mod pushdown;
 mod reference;
 mod session;
+mod snapshot;
 mod tasks;
 #[cfg(test)]
 mod test_postgres;
@@ -53,7 +55,7 @@ fn create_provider<'a>(
             reference,
             password,
             args.enable_row_security,
-            args.max_connections,
+            args.connection_limit.clone(),
         )
         .await?;
         Ok(Arc::new(table) as Arc<dyn TableProvider>)

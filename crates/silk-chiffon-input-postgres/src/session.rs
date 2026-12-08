@@ -10,6 +10,7 @@ use tokio_postgres::{
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::{
+    limit::CountedConnection,
     reference::{Host, PostgresReference, TlsMode},
     tls,
 };
@@ -44,17 +45,23 @@ impl Session {
     /// Connects and begins a transaction.
     ///
     /// Unless `enable_row_security` is set, a statement that a row-level security policy would
-    /// filter is an error.
+    /// filter is an error. `counted` is dropped when the connection closes, which can be after the
+    /// session was dropped.
     pub(crate) async fn open(
         reference: &PostgresReference,
         password: Option<&[u8]>,
         enable_row_security: bool,
+        counted: CountedConnection,
     ) -> Result<Self> {
         let tls = tls::connector(&reference.tls)?;
         let (client, connection) = connect(reference, password, &tls)
             .await
             .context("cannot connect to Postgres")?;
-        let connection = tokio::spawn(connection);
+        let connection = tokio::spawn(async move {
+            let result = connection.await;
+            drop(counted);
+            result
+        });
 
         let session = Self {
             client,
@@ -110,6 +117,21 @@ impl Session {
         let token = self.client.cancel_token();
         let tls = self.tls.clone();
         tokio::spawn(async move { token.cancel_query(tls).await });
+    }
+
+    /// Closes the connection, and waits until it no longer counts.
+    ///
+    /// The session must not be running a statement.
+    pub(crate) async fn close(self) {
+        drop(self.client);
+        let connection = self
+            .connection
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(connection) = connection {
+            // the session is no longer needed, so it does not matter how the connection ended
+            let _ = connection.await;
+        }
     }
 
     async fn begin(&self) -> Result<()> {
@@ -187,7 +209,7 @@ async fn connect(
 }
 
 /// Returns the code of an error that the server sent.
-fn sql_state(error: &anyhow::Error) -> Option<&SqlState> {
+pub(crate) fn sql_state(error: &anyhow::Error) -> Option<&SqlState> {
     error.downcast_ref::<tokio_postgres::Error>()?.code()
 }
 
@@ -202,11 +224,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_postgres::{PASSWORD, certificate, reference};
+    use crate::test_postgres::{PASSWORD, certificate, reference, uncounted};
 
     async fn open(host: &str, parameters: &str) -> Result<Session> {
         let reference = reference("postgres", host, parameters, Some("SELECT 1"));
-        Session::open(&reference, Some(PASSWORD), false).await
+        Session::open(&reference, Some(PASSWORD), false, uncounted()).await
     }
 
     async fn assert_encrypted(host: &str, parameters: &str) {
@@ -286,7 +308,7 @@ mod tests {
             let reference =
                 PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
                     .unwrap();
-            let error = Session::open(&reference, Some(b"secret"), false)
+            let error = Session::open(&reference, Some(b"secret"), false, uncounted())
                 .await
                 .err()
                 .unwrap();
@@ -312,7 +334,11 @@ mod tests {
         let reference =
             PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
                 .unwrap();
-        assert!(Session::open(&reference, None, false).await.is_err());
+        assert!(
+            Session::open(&reference, None, false, uncounted())
+                .await
+                .is_err()
+        );
         // the protocol version, 3.0, where a TLS request would have 80877103
         assert_eq!(server.await.unwrap(), 3 << 16);
     }
@@ -328,7 +354,7 @@ mod tests {
 
         let opened = timeout(
             Duration::from_secs(10),
-            Session::open(&reference, None, false),
+            Session::open(&reference, None, false, uncounted()),
         );
         let error = opened.await.expect("no limit applied").err().unwrap();
         let error = format!("{error:#}");
@@ -358,7 +384,10 @@ mod tests {
         let reference =
             PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
                 .unwrap();
-        let error = Session::open(&reference, None, false).await.err().unwrap();
+        let error = Session::open(&reference, None, false, uncounted())
+            .await
+            .err()
+            .unwrap();
         let error = format!("{error:#}");
         assert!(error.contains("too many clients already"), "{error}");
         server.await.unwrap();
@@ -368,7 +397,7 @@ mod tests {
     #[ignore = "needs the server from `just test-postgres`"]
     async fn errors_do_not_contain_a_wrong_password() {
         let reference = reference("postgres", "localhost", "", Some("SELECT 1"));
-        let error = Session::open(&reference, Some(b"hunter2"), false)
+        let error = Session::open(&reference, Some(b"hunter2"), false, uncounted())
             .await
             .err()
             .unwrap();

@@ -1,10 +1,16 @@
 //! The servers that `scripts/test_postgres.py` starts for the ignored tests.
 
-use std::env::{self, VarError};
+use std::{
+    env::{self, VarError},
+    num::NonZeroUsize,
+};
 
 use tokio_postgres::{Client, Config, NoTls};
 
-use crate::reference::PostgresReference;
+use crate::{
+    limit::{ConnectionLimit, CountedConnection},
+    reference::PostgresReference,
+};
 
 /// The password of the superuser, `postgres`.
 pub(crate) const PASSWORD: &[u8] = b"postgres";
@@ -24,6 +30,11 @@ pub(crate) fn reference(
 ) -> PostgresReference {
     let url = format!("postgres://{user}@{host}:{}/postgres{suffix}", port());
     PostgresReference::parse(&url, query, |_| Err(VarError::NotPresent)).unwrap()
+}
+
+/// Counts a connection toward a limit that nothing else uses.
+pub(crate) fn uncounted() -> CountedConnection {
+    ConnectionLimit::new(NonZeroUsize::MIN).add_needed()
 }
 
 /// Connects to a database as a superuser.

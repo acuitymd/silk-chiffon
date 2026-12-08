@@ -597,9 +597,11 @@ Examples:
 - `--postgres-query <SQL>` — Read the result of this Postgres query instead of a table.
 
   The server runs the query, which must be one Postgres SQL statement that returns rows. Every Postgres --from must name only a database, as in postgres://host/database, and the query runs against each one. --query runs afterward, over the combined results.
-- `--postgres-max-connections <COUNT>` — Limit the connections used to read one table.
+- `--postgres-max-connections <COUNT>` — Limit the Postgres connections of the command.
 
-  A table or materialized view of more than 1,000 pages, usually about 8 MB, is split across connections. Views, partitioned tables, and --postgres-query are not, and neither is a table if Postgres uses an index to find the rows that --query selects. The limit applies to each table separately. A --query that reads a table twice, for example to join it with itself, can use twice as many connections.
+  The limit covers all tables and servers together. Every --from gets one connection, even if that exceeds the limit, and one more for each additional time that --query reads it, for example to join it with itself.
+
+  The other connections split tables and materialized views of more than 1,000 pages, usually about 8 MB. Views, partitioned tables, and --postgres-query are not split, and neither is a table if Postgres uses an index to find the rows that --query selects.
 
   Default value: `4`
 - `--postgres-enable-row-security` — Read only the rows that row-level security policies allow.

@@ -168,6 +168,11 @@ impl TaskQueue {
         &self.tasks
     }
 
+    /// Returns whether every task was taken.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.tasks.count()
+    }
+
     /// Returns the statement of the next task, or `None` after the last one.
     pub(crate) fn take(&self) -> Option<String> {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
