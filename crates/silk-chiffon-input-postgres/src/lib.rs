@@ -10,6 +10,7 @@ mod describe;
 mod execution;
 mod password;
 mod provider;
+mod pushdown;
 mod reference;
 mod session;
 mod tasks;

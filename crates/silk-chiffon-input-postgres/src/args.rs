@@ -25,9 +25,10 @@ pub(crate) struct PostgresInputArgs {
     /// Limit the connections used to read one table.
     ///
     /// A table or materialized view of more than 1,000 pages, usually about 8 MB, is split across
-    /// connections. Views, partitioned tables, and --postgres-query are not. The limit applies to
-    /// each table separately. A --query that reads a table twice, for example to join it with
-    /// itself, can use twice as many connections.
+    /// connections. Views, partitioned tables, and --postgres-query are not, and neither is a table
+    /// if Postgres uses an index to find the rows that --query selects. The limit applies to each
+    /// table separately. A --query that reads a table twice, for example to join it with itself, can
+    /// use twice as many connections.
     #[arg(
         id = "postgres-max-connections",
         long = "postgres-max-connections",

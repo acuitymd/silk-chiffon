@@ -16,7 +16,7 @@ the container. It needs Docker and cargo-nextest.
 
 The tests find the server through two variables:
 
-    SILK_CHIFFON_TEST_POSTGRES_PORT            its port on localhost
+    SILK_CHIFFON_TEST_POSTGRES_PORT            its port on 127.0.0.1
     SILK_CHIFFON_TEST_POSTGRES_CERTIFICATES    a directory with the certificate of the authority that
                                                signed the server's certificate, ca.pem, and of one that
                                                did not, other-ca.pem
@@ -68,7 +68,7 @@ def write_certificates(server: Path, client: Path) -> None:
 
 @contextmanager
 def postgres(version: str, certificates: Path) -> Iterator[str]:
-    """Start a server and yield its port on localhost."""
+    """Start a server and yield its port on 127.0.0.1."""
     name = f"silk-chiffon-test-postgres-{version}-{os.getpid()}"
     try:
         docker(

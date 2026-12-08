@@ -41,6 +41,14 @@ const CHANGED_SINCE_SNAPSHOT_SQL: &str = "
 /// A column with `attnotnull` can still return nulls. Postgres does not check the rows of a foreign
 /// table, the children of a table can allow nulls, and a `NOT VALID` constraint does not apply to
 /// rows that existed before it.
+///
+/// `bytewise_columns` are the ones with a deterministic collation, in which only texts with the same
+/// bytes are equal. Postgres 12 added other collations, and the column of `pg_collation` that tells them
+/// apart. In a database that is not in UTF-8, a literal can have a character that the database cannot
+/// store, and that is an error.
+///
+/// `stores_rows` looks for foreign tables among the partitions and children that the transaction has
+/// locked.
 const RELATION_SQL: &str = "
     SELECT
         relation.relkind,
@@ -62,7 +70,21 @@ const RELATION_SQL: &str = "
                         AND conkey = ARRAY[attnum]
                         AND NOT convalidated
                 )
-        ) AS non_null_columns
+        ) AS non_null_columns,
+        ARRAY(
+            SELECT attnum
+            FROM pg_catalog.pg_attribute
+            JOIN pg_catalog.pg_collation ON pg_collation.oid = attcollation
+            WHERE attrelid = relation.oid
+                AND to_jsonb(pg_collation) ->> 'collisdeterministic' IS DISTINCT FROM 'false'
+                AND current_setting('server_encoding') = 'UTF8'
+        ) AS bytewise_columns,
+        relation.relkind IN ('r', 'm', 'p') AND NOT EXISTS (
+            SELECT
+            FROM pg_catalog.pg_locks AS held
+            JOIN pg_catalog.pg_class AS part ON part.oid = held.relation
+            WHERE held.pid = pg_backend_pid() AND part.relkind = 'f'
+        ) AS stores_rows
     FROM pg_catalog.pg_class AS relation
     WHERE relation.oid = $1::text::regclass
 ";
@@ -71,11 +93,15 @@ pub(crate) struct DescribedSource {
     pub(crate) schema: SchemaRef,
     /// The Postgres type of each field in `schema`.
     pub(crate) types: Vec<Type>,
+    /// Whether two values of each field in `schema` are equal in Postgres only if their text has the
+    /// same bytes. `false` for a field that is not text, and for a query.
+    pub(crate) bytewise_text: Vec<bool>,
     /// `None` for a query.
     pub(crate) relation: Option<Relation>,
 }
 
-/// The facts that decide whether a relation can be read in page ranges.
+/// The facts that decide whether a relation can be read in page ranges, and whether Postgres can filter
+/// its rows.
 #[derive(Debug)]
 pub(crate) struct Relation {
     /// `pg_class.relkind`, such as `r` for an ordinary table and `m` for a materialized view.
@@ -86,6 +112,9 @@ pub(crate) struct Relation {
     pub(crate) can_select_table: bool,
     /// Whether other tables or partitions inherit from this one, or did before.
     pub(crate) has_children: bool,
+    /// Whether this database stores the rows. A view computes them, and a foreign table gets them from
+    /// another server.
+    pub(crate) stores_rows: bool,
     /// `server_version_num`, such as 140025 for Postgres 14.25.
     pub(crate) server_version: i32,
 }
@@ -137,6 +166,14 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
     let row = client.query_one(RELATION_SQL, &[&name]).await?;
 
     let non_null_columns = row.get::<_, Vec<i16>>("non_null_columns");
+    let bytewise_columns = row.get::<_, Vec<i16>>("bytewise_columns");
+    let bytewise_text = statement.columns().iter().map(|column| {
+        // Postgres ignores the trailing spaces of a `char(n)`, and shortens a literal for a `name`
+        matches!(*column.type_(), Type::TEXT | Type::VARCHAR)
+            && column
+                .column_id()
+                .is_some_and(|id| bytewise_columns.contains(&id))
+    });
     let schema = arrow_schema(statement.columns(), |column| {
         column
             .column_id()
@@ -145,11 +182,13 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
     Ok(DescribedSource {
         schema,
         types: postgres_types(statement.columns()),
+        bytewise_text: bytewise_text.collect(),
         relation: Some(Relation {
             kind: char::from(row.get::<_, i8>("relkind").cast_unsigned()),
             pages: usize::try_from(row.get::<_, i64>("pages"))?,
             can_select_table: row.get("can_select_table"),
             has_children: row.get("relhassubclass"),
+            stores_rows: row.get("stores_rows"),
             server_version: row.get("server_version"),
         }),
     })
@@ -171,6 +210,7 @@ async fn describe_query(session: &Session, query: &str) -> Result<DescribedSourc
     Ok(DescribedSource {
         schema: arrow_schema(statement.columns(), |_| true)?,
         types: postgres_types(statement.columns()),
+        bytewise_text: vec![false; statement.columns().len()],
         relation: None,
     })
 }
@@ -217,13 +257,13 @@ mod tests {
 
     async fn describe_table(schema: &str, table: &str) -> Result<DescribedSource> {
         let path = format!("/{schema}/{table}");
-        let reference = reference("postgres", "localhost", &path, None);
+        let reference = reference("postgres", "127.0.0.1", &path, None);
         let session = Session::open(&reference, Some(PASSWORD), false).await?;
         describe(&session, &reference.source).await
     }
 
     async fn describe_query(query: &str) -> Result<DescribedSource> {
-        let reference = reference("postgres", "localhost", "", Some(query));
+        let reference = reference("postgres", "127.0.0.1", "", Some(query));
         let session = Session::open(&reference, Some(PASSWORD), false).await?;
         describe(&session, &reference.source).await
     }
@@ -356,7 +396,7 @@ mod tests {
             ("partitioned", 'p', true),
         ] {
             let path = format!("/facts/{table}");
-            let reference = reference("facts_reader", "localhost", &path, None);
+            let reference = reference("facts_reader", "127.0.0.1", &path, None);
             let session = Session::open(&reference, Some(PASSWORD), false)
                 .await
                 .unwrap();
@@ -413,7 +453,7 @@ mod tests {
         let sql = "CREATE TABLE orders (id int)";
         admin.batch_execute(sql).await.unwrap();
 
-        let reference = reference("postgres", "localhost", "/locking/orders", None);
+        let reference = reference("postgres", "127.0.0.1", "/locking/orders", None);
         let session = Session::open(&reference, Some(PASSWORD), false)
             .await
             .unwrap();
@@ -450,7 +490,7 @@ mod tests {
                     Some(format!("SELECT * FROM {schema}.orders")),
                 )
             };
-            let reference = reference("postgres", "localhost", &path, query.as_deref());
+            let reference = reference("postgres", "127.0.0.1", &path, query.as_deref());
             let session = Session::open(&reference, Some(PASSWORD), false)
                 .await
                 .unwrap();
@@ -569,7 +609,7 @@ mod tests {
     async fn rows_that_are_inserted_after_the_snapshot_do_not_restart_the_transaction() {
         let admin = create_schema("inserted").await;
         admin.batch_execute(ORDERS).await.unwrap();
-        let reference = reference("postgres", "localhost", "/inserted/orders", None);
+        let reference = reference("postgres", "127.0.0.1", "/inserted/orders", None);
         let session = Session::open(&reference, Some(PASSWORD), false)
             .await
             .unwrap();
@@ -609,7 +649,7 @@ mod tests {
 
         let query = Some("SELECT * FROM policies.orders");
         for (path, query) in [("/policies/orders", None), ("", query)] {
-            let reference = reference("policies_reader", "localhost", path, query);
+            let reference = reference("policies_reader", "127.0.0.1", path, query);
 
             let session = Session::open(&reference, Some(PASSWORD), false)
                 .await

@@ -3,9 +3,9 @@
 use std::{fmt, sync::Arc};
 
 use anyhow::Result;
-use arrow::array::RecordBatch;
+use arrow::{array::RecordBatch, datatypes::SchemaRef};
 use datafusion::{
-    common::{DataFusionError, project_schema, tree_node::TreeNodeRecursion},
+    common::{DataFusionError, tree_node::TreeNodeRecursion},
     execution::{
         SendableRecordBatchStream, TaskContext,
         memory_pool::{MemoryConsumer, MemoryReservation},
@@ -19,11 +19,11 @@ use datafusion::{
     },
 };
 use futures::stream;
+use tokio_postgres::types::Type;
 
 use crate::{
     copy_stream::{CopyRow, CopyRows},
     decode::{BatchBuilder, BatchLimits},
-    describe::DescribedSource,
     session::Session,
     tasks::{TaskQueue, Tasks},
 };
@@ -35,36 +35,37 @@ pub(crate) struct PostgresReadExec {
     /// One for each partition.
     sessions: Vec<Arc<Session>>,
     queue: TaskQueue,
-    source: Arc<DescribedSource>,
-    /// The columns of `source` to return. `None` returns all of them.
-    projection: Option<Vec<usize>>,
+    /// The Postgres type of each column.
+    types: Arc<[Type]>,
+    /// How many filters the tasks apply.
+    filters: usize,
     properties: Arc<PlanProperties>,
 }
 
 impl PostgresReadExec {
     /// Creates a plan with a partition for each of `sessions`.
     ///
-    /// The partitions share `tasks`, which return the columns of `source`.
+    /// The partitions share `tasks`, which return columns of `types`. `schema` has their Arrow fields.
     pub(crate) fn new(
         sessions: Vec<Arc<Session>>,
         tasks: Tasks,
-        source: Arc<DescribedSource>,
-        projection: Option<&[usize]>,
-    ) -> datafusion::common::Result<Self> {
-        let schema = project_schema(&source.schema, projection)?;
+        schema: SchemaRef,
+        types: Arc<[Type]>,
+        filters: usize,
+    ) -> Self {
         let partitions = sessions.len();
-        Ok(Self {
+        Self {
             sessions,
             queue: TaskQueue::new(tasks),
-            source,
-            projection: projection.map(<[usize]>::to_vec),
+            types,
+            filters,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
                 Partitioning::UnknownPartitioning(partitions),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
-        })
+        }
     }
 }
 
@@ -103,8 +104,8 @@ impl ExecutionPlan for PostgresReadExec {
         Ok(Arc::new(Self {
             sessions: self.sessions.clone(),
             queue: self.queue.refilled(),
-            source: Arc::clone(&self.source),
-            projection: self.projection.clone(),
+            types: Arc::clone(&self.types),
+            filters: self.filters,
             properties: Arc::clone(&self.properties),
         }))
     }
@@ -118,14 +119,12 @@ impl ExecutionPlan for PostgresReadExec {
             rows: context.session_config().batch_size(),
             bytes: BATCH_BYTES,
         };
-        let schema = Arc::clone(&self.source.schema);
         let reader = BatchReader {
             session: Arc::clone(&self.sessions[partition]),
             queue: self.queue.clone(),
-            source: Arc::clone(&self.source),
+            types: Arc::clone(&self.types),
             copy: None,
-            builder: BatchBuilder::new(schema, &self.source.types, limits),
-            projection: self.projection.clone(),
+            builder: BatchBuilder::new(self.schema(), &self.types, limits),
             reservation: MemoryConsumer::new(self.name()).register(context.memory_pool()),
         };
         let batches = stream::try_unfold(reader, |mut reader| async move {
@@ -143,33 +142,28 @@ impl ExecutionPlan for PostgresReadExec {
 struct BatchReader {
     session: Arc<Session>,
     queue: TaskQueue,
-    source: Arc<DescribedSource>,
+    types: Arc<[Type]>,
     /// The COPY of the last task that this partition took.
     copy: Option<CopyRows>,
     builder: BatchBuilder,
-    projection: Option<Vec<usize>>,
     reservation: MemoryReservation,
 }
 
 impl BatchReader {
     /// Returns the next batch, whose memory stays reserved until the next call.
     async fn next_batch(&mut self) -> datafusion::common::Result<Option<RecordBatch>> {
-        let batch = loop {
+        loop {
             self.reservation
                 .try_resize(self.builder.allocated_bytes())?;
             let Some(row) = self.next_row().await.map_err(external_error)? else {
-                break self.builder.finish().map_err(external_error)?;
+                return self.builder.finish().map_err(external_error);
             };
             let batch = self.builder.append(&row.fields()).map_err(external_error)?;
             if batch.is_some() {
                 // the builder already has the first row of the next batch
                 self.reservation.try_grow(self.builder.allocated_bytes())?;
-                break batch;
+                return Ok(batch);
             }
-        };
-        match (batch, &self.projection) {
-            (Some(batch), Some(projection)) => Ok(Some(batch.project(projection)?)),
-            (batch, _) => Ok(batch),
         }
     }
 
@@ -185,7 +179,7 @@ impl BatchReader {
                 return Ok(None);
             };
             let session = Arc::clone(&self.session);
-            self.copy = Some(CopyRows::start(session, &task, &self.source.types).await?);
+            self.copy = Some(CopyRows::start(session, &task, &self.types).await?);
         }
     }
 }
@@ -204,9 +198,10 @@ impl DisplayAs for PostgresReadExec {
         let columns = ProjectSchemaDisplay(&schema);
         write!(
             formatter,
-            "PostgresReadExec: connections={}, tasks={}, projection={columns}",
+            "PostgresReadExec: connections={}, tasks={}, filters={}, projection={columns}",
             self.sessions.len(),
             self.queue.tasks().count(),
+            self.filters,
         )
     }
 }
@@ -216,7 +211,8 @@ impl fmt::Debug for PostgresReadExec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PostgresReadExec")
-            .field("projection", &self.projection)
+            .field("connections", &self.sessions.len())
+            .field("filters", &self.filters)
             .finish_non_exhaustive()
     }
 }

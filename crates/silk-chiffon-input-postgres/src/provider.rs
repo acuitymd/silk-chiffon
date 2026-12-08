@@ -14,17 +14,19 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session as DataFusionSession, TableProvider},
+    common::{internal_datafusion_err, project_schema},
     datasource::TableType,
-    logical_expr::Expr,
+    logical_expr::{Expr, TableProviderFilterPushDown},
     physical_plan::ExecutionPlan,
 };
 use futures::future::try_join_all;
 use postgres_protocol::escape::escape_literal;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::{SimpleQueryMessage, error::SqlState};
 
 use crate::{
     describe::{DescribedSource, describe},
     execution::{PostgresReadExec, external_error},
+    pushdown::condition,
     reference::PostgresReference,
     session::Session,
     tasks::Tasks,
@@ -62,6 +64,39 @@ impl PostgresTable {
             first_session: Arc::new(session),
             first_session_has_a_scan: AtomicBool::new(false),
         })
+    }
+
+    /// Plans the statements of a scan.
+    ///
+    /// If Postgres would use an index to find the rows that meet `conditions`, one statement reads them.
+    /// Every page range would otherwise search the index for all of them.
+    async fn tasks(&self, columns: &[usize], conditions: &[String]) -> Result<Tasks> {
+        let tasks = Tasks::plan(&self.reference.source, &self.source, columns, conditions);
+        if tasks.count() > 1 && !conditions.is_empty() {
+            let whole = tasks.whole();
+            if !self.scans_sequentially(&whole).await? {
+                return Ok(Tasks::Whole(whole));
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// Returns whether Postgres would read all pages of the table for `select`.
+    async fn scans_sequentially(&self, select: &str) -> Result<bool> {
+        let explain = format!("EXPLAIN (FORMAT JSON) {select}");
+        let explain = self.first_session.client.simple_query(&explain);
+        let messages = self
+            .first_session
+            .run(explain)
+            .await
+            .context("cannot plan the read from Postgres")?;
+        // A parallel scan has the same type, below a Gather node. A literal in the plan cannot contain
+        // this text, because its quotes are escaped.
+        let sequential = r#""Node Type": "Seq Scan""#;
+        Ok(messages.iter().any(|message| {
+            matches!(message, SimpleQueryMessage::Row(row)
+                if row.get(0).is_some_and(|plan| plan.contains(sequential)))
+        }))
     }
 
     /// Returns up to `count` sessions that read the same snapshot and have locked what `tasks` read.
@@ -162,10 +197,22 @@ impl TableProvider for PostgresTable {
         &self,
         state: &dyn DataFusionSession,
         projection: Option<&[usize]>,
-        _filters: &[Expr],
+        filters: &[Expr],
+        // DataFusion applies the limit after the partitions are merged, and then drops their streams
         _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let tasks = Tasks::plan(&self.reference.source, self.source.relation.as_ref());
+        let fields = self.source.schema.fields();
+        let columns = projection.map_or_else(|| (0..fields.len()).collect(), <[usize]>::to_vec);
+        // leaving a filter out would return too many rows
+        let conditions = filters
+            .iter()
+            .map(|filter| condition(filter, &self.source))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| internal_datafusion_err!("Postgres cannot apply one of the filters"))?;
+        let tasks = self
+            .tasks(&columns, &conditions)
+            .await
+            .map_err(external_error)?;
         let partitions = tasks
             .count()
             .min(self.max_connections.get())
@@ -174,12 +221,29 @@ impl TableProvider for PostgresTable {
             .sessions(&tasks, partitions)
             .await
             .map_err(external_error)?;
+        let types = columns
+            .iter()
+            .map(|index| self.source.types[*index].clone());
         Ok(Arc::new(PostgresReadExec::new(
             sessions,
             tasks,
-            Arc::clone(&self.source),
-            projection,
-        )?))
+            project_schema(&self.source.schema, projection)?,
+            types.collect(),
+            conditions.len(),
+        )))
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
+        let support = filters
+            .iter()
+            .map(|filter| match condition(filter, &self.source) {
+                Some(_) => TableProviderFilterPushDown::Exact,
+                None => TableProviderFilterPushDown::Unsupported,
+            });
+        Ok(support.collect())
     }
 }
 
@@ -203,11 +267,13 @@ mod tests {
     };
     use datafusion::{
         common::DataFusionError,
+        datasource::MemTable,
         execution::{SendableRecordBatchStream, runtime_env::RuntimeEnvBuilder},
-        physical_plan::{ExecutionPlanProperties, execute_stream},
+        physical_plan::{ExecutionPlanProperties, displayable, execute_stream},
         prelude::{DataFrame, SessionConfig, SessionContext},
     };
     use futures::{StreamExt, TryStreamExt};
+    use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::IndexedRandom};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -220,13 +286,13 @@ mod tests {
     use super::*;
     use crate::{
         execution::BATCH_BYTES,
-        test_postgres::{PASSWORD, create_schema, reference},
+        test_postgres::{PASSWORD, connect, create_schema, reference},
     };
 
     const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     async fn open(suffix: &str, query: Option<&str>) -> Result<PostgresTable> {
-        let reference = reference("postgres", "localhost", suffix, query);
+        let reference = reference("postgres", "127.0.0.1", suffix, query);
         let password = Some(PASSWORD.to_vec());
         PostgresTable::open(reference, password, false, MAX_CONNECTIONS).await
     }
@@ -484,8 +550,10 @@ mod tests {
             SELECT id, repeat('x', 500) AS note FROM generate_series(1, 2500) AS id;
     ";
 
+    /// Returns the tasks that read every column and row of `table`.
     fn tasks(table: &PostgresTable) -> Tasks {
-        Tasks::plan(&table.reference.source, table.source.relation.as_ref())
+        let columns = (0..table.source.types.len()).collect::<Vec<_>>();
+        Tasks::plan(&table.reference.source, &table.source, &columns, &[])
     }
 
     /// Plans to read every column of `table`.
@@ -568,7 +636,7 @@ mod tests {
         ] {
             let case = format!("{table}_{max_connections}_{target_partitions}");
             let suffix = format!("/connections/{table}?options=-c%20application_name%3D{case}");
-            let reference = reference("postgres", "localhost", &suffix, None);
+            let reference = reference("postgres", "127.0.0.1", &suffix, None);
             let limit = NonZeroUsize::new(max_connections).unwrap();
             let table = PostgresTable::open(reference, Some(PASSWORD.to_vec()), false, limit)
                 .await
@@ -691,7 +759,7 @@ mod tests {
         admin.batch_execute(sql).await.unwrap();
 
         let user = "column_grants_reader";
-        let reference = reference(user, "localhost", "/column_grants/orders", None);
+        let reference = reference(user, "127.0.0.1", "/column_grants/orders", None);
         let password = Some(PASSWORD.to_vec());
         let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
             .await
@@ -723,7 +791,7 @@ mod tests {
         admin.batch_execute(sql).await.unwrap();
 
         let suffix = "/one_error/orders?options=-c%20application_name%3Done_error";
-        let reference = reference("one_error_reader", "localhost", suffix, None);
+        let reference = reference("one_error_reader", "127.0.0.1", suffix, None);
         let password = Some(PASSWORD.to_vec());
         let table = PostgresTable::open(reference, password, true, MAX_CONNECTIONS)
             .await
@@ -764,6 +832,452 @@ mod tests {
         ";
         let batches = read(table, sql).await.unwrap();
         assert_eq!(numbers(&batches), [2400, 1700, 1000, 300]);
+    }
+
+    /// Plans `sql` like `plan`, and returns the plan and how DataFusion prints it.
+    async fn physical_plan(
+        context: &SessionContext,
+        sql: &str,
+    ) -> (Arc<dyn ExecutionPlan>, String) {
+        let plan = context.sql(sql).await.unwrap();
+        let plan = plan.create_physical_plan().await.unwrap();
+        let printed = displayable(plan.as_ref()).indent(false).to_string();
+        (plan, printed)
+    }
+
+    fn ids(batches: &[RecordBatch]) -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|batch| batch["id"].as_primitive::<Int32Type>().values())
+            .copied()
+            .collect()
+    }
+
+    fn sorted_ids(batches: &[RecordBatch]) -> Vec<i32> {
+        let mut ids = ids(batches);
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The names, types, and values of columns whose comparisons could differ between Postgres and
+    /// DataFusion.
+    const SAMPLES: [(&str, &str, &[&str]); 17] = [
+        ("small", "smallint", &["-32768", "-1", "0", "1", "32767"]),
+        (
+            "medium",
+            "int",
+            &["-2147483648", "-1", "0", "1", "2147483647"],
+        ),
+        (
+            "large",
+            "bigint",
+            &["-9223372036854775807", "-1", "0", "9223372036854775807"],
+        ),
+        ("flag", "bool", &["true", "false"]),
+        (
+            "day",
+            "date",
+            &["0001-01-01", "1969-12-31", "2024-02-29", "9999-12-31"],
+        ),
+        (
+            "created",
+            "timestamp",
+            &[
+                "0001-01-01 00:00:00",
+                "1969-12-31 23:59:59.999999",
+                "2024-02-29 12:30:00",
+                "9999-12-31 23:59:59.999999",
+            ],
+        ),
+        (
+            "updated",
+            "timestamptz",
+            &[
+                "0001-01-01 00:00:00+00",
+                "2024-02-29 12:30:00+00",
+                "2024-02-29 18:00:00.5+00",
+                "9999-12-31 23:59:59.999999+00",
+            ],
+        ),
+        (
+            "price",
+            "numeric(12,2)",
+            &["-9999999999.99", "-0.01", "0", "1.5", "9999999999.99"],
+        ),
+        (
+            "total",
+            "numeric",
+            &[
+                "-12345678901234567890123456789012345678.1",
+                "0",
+                "0.00000000000000000000000000000000000001",
+                "1.50",
+            ],
+        ),
+        (
+            "ratio",
+            "double precision",
+            &[
+                "CAST('-0' AS double precision)",
+                "0.0",
+                "1.5",
+                "CAST('NaN' AS double precision)",
+                "-CAST('NaN' AS double precision)",
+            ],
+        ),
+        ("label", "text", TEXTS),
+        ("label_c", "text COLLATE \"C\"", TEXTS),
+        ("label_icu", "text COLLATE \"en-x-icu\"", TEXTS),
+        ("label_any_case", "text COLLATE any_case", TEXTS),
+        ("short", "varchar(5)", TEXTS),
+        ("code", "code", TEXTS),
+        ("padded", "char(5)", TEXTS),
+    ];
+    const TEXTS: &[&str] = &[
+        "", "a", "A", "a ", "a\\b", "it's", "B", "\u{e9}", "e\u{301}",
+    ];
+
+    /// Returns `value` as a literal for Postgres and for DataFusion.
+    fn sample_literal(postgres_type: &str, value: &str) -> String {
+        match postgres_type {
+            "smallint" | "int" | "bigint" | "bool" | "double precision" => value.to_owned(),
+            _ => format!("'{}'", value.replace('\'', "''")),
+        }
+    }
+
+    /// Creates `samples` with one row on each of 2,500 pages, which are three tasks.
+    async fn create_samples(admin: &Client, rng: &mut SmallRng) {
+        let columns = SAMPLES.map(|(name, postgres_type, _)| format!("{name} {postgres_type}"));
+        let rows = (1..=2500)
+            .map(|id| {
+                let values = SAMPLES.map(|(_, postgres_type, values)| {
+                    if rng.random_bool(0.2) {
+                        "NULL".to_owned()
+                    } else {
+                        sample_literal(postgres_type, values.choose(rng).unwrap())
+                    }
+                });
+                format!("({id}, repeat('x', 500), {})", values.join(", "))
+            })
+            .collect::<Vec<_>>();
+        let sql = format!(
+            "
+            CREATE COLLATION any_case (
+                provider = icu, locale = 'und-u-ks-level2', deterministic = false
+            );
+            CREATE DOMAIN code AS varchar(5);
+            CREATE TABLE samples (id int, padding text, {}) WITH (fillfactor = 10);
+            INSERT INTO samples VALUES {};
+            ",
+            columns.join(", "),
+            rows.join(", "),
+        );
+        admin.batch_execute(&sql).await.unwrap();
+    }
+
+    fn random_filter(rng: &mut SmallRng, depth: usize) -> String {
+        if depth > 0 && rng.random_bool(0.7) {
+            let mut operand = || random_filter(rng, depth - 1);
+            let (left, right) = (operand(), operand());
+            return match rng.random_range(0..3) {
+                0 => format!("({left}) AND ({right})"),
+                1 => format!("({left}) OR ({right})"),
+                _ => format!("NOT ({left})"),
+            };
+        }
+        let (name, postgres_type, values) = *SAMPLES.choose(rng).unwrap();
+        let mut literal = || {
+            let literal = sample_literal(postgres_type, values.choose(rng).unwrap());
+            // DataFusion would read the text in an IN list as nanoseconds, which start in 1677
+            match postgres_type {
+                "timestamp" => format!("arrow_cast({literal}, 'Timestamp(Microsecond, None)')"),
+                "timestamptz" => {
+                    format!("arrow_cast({literal}, 'Timestamp(Microsecond, Some(\"UTC\"))')")
+                }
+                _ => literal,
+            }
+        };
+        let literals = [literal(), literal(), literal(), literal()];
+        let not = if rng.random_bool(0.5) { "NOT " } else { "" };
+        match rng.random_range(0..6) {
+            0 => format!("{name} IS {not}NULL"),
+            1 => format!("{name} {not}IN ({})", literals.join(", ")),
+            _ => {
+                let operators = ["=", "<>", "<", "<=", ">", ">="];
+                let operator = operators.choose(rng).unwrap();
+                format!("{name} {operator} {}", literals[0])
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_random_filters_returns_the_rows_that_datafusion_returns() {
+        let seed = rand::random::<u64>();
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let admin = create_schema("random_filters").await;
+        create_samples(&admin, &mut rng).await;
+
+        let unusual_settings =
+            "?options=-c%20DateStyle%3DGerman,DMY%20-c%20TimeZone%3DAsia/Kolkata";
+        for settings in ["", unusual_settings] {
+            let suffix = format!("/random_filters/samples{settings}");
+            let table = open(&suffix, None).await.unwrap();
+            let context = SessionContext::new();
+            let all = plan(&context, table, "SELECT * FROM data").await.unwrap();
+            let all = all.collect().await.unwrap();
+            let in_memory = MemTable::try_new(all[0].schema(), vec![all]).unwrap();
+            context
+                .register_table("in_memory", Arc::new(in_memory))
+                .unwrap();
+
+            let mut applied_by_postgres = 0;
+            for _ in 0..100 {
+                let filter = random_filter(&mut rng, 3);
+                let sql = format!("SELECT id FROM in_memory WHERE {filter}");
+                let expected = context.sql(&sql).await.unwrap().collect().await.unwrap();
+
+                let sql = format!("SELECT id FROM data WHERE {filter}");
+                let (plan, printed) = physical_plan(&context, &sql).await;
+                let batches = collect(plan, &context).await;
+                let (actual, expected) = (sorted_ids(&batches), sorted_ids(&expected));
+                assert!(
+                    actual == expected,
+                    "seed {seed}: {} rows instead of {} for {filter}\n{printed}",
+                    actual.len(),
+                    expected.len(),
+                );
+                if printed.contains("PostgresReadExec") && !printed.contains("FilterExec") {
+                    applied_by_postgres += 1;
+                }
+            }
+            assert!(
+                applied_by_postgres > 20,
+                "seed {seed}: {applied_by_postgres}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_needs_access_only_to_the_columns_that_a_plan_uses() {
+        let admin = create_schema("some_grants").await;
+        let sql = "
+            CREATE TABLE orders AS
+                SELECT id, id % 2 = 0 AS even, 'hidden' AS note FROM generate_series(1, 4) AS id;
+            CREATE ROLE some_grants_reader LOGIN PASSWORD 'postgres';
+            GRANT USAGE ON SCHEMA some_grants TO some_grants_reader;
+            GRANT SELECT (id, even) ON orders TO some_grants_reader;
+        ";
+        admin.batch_execute(sql).await.unwrap();
+        let read_as_reader = async |sql| {
+            let user = "some_grants_reader";
+            let reference = reference(user, "127.0.0.1", "/some_grants/orders", None);
+            let password = Some(PASSWORD.to_vec());
+            let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
+                .await
+                .unwrap();
+            read(table, sql).await
+        };
+
+        for (sql, expected) in [
+            ("SELECT count(*) FROM data", 4),
+            ("SELECT id::bigint FROM data WHERE even AND id > 2", 4),
+            (
+                "SELECT sum(a.id) FROM data AS a JOIN data AS b ON a.id = b.id",
+                10,
+            ),
+        ] {
+            let batches = read_as_reader(sql).await.unwrap();
+            assert_eq!(numbers(&batches), [expected], "{sql}");
+        }
+        for sql in [
+            "SELECT id, note FROM data",
+            "SELECT id FROM data WHERE note = 'hidden'",
+        ] {
+            let error = message(read_as_reader(sql).await.unwrap_err());
+            assert!(error.contains("permission denied"), "{sql}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_columns_keeps_the_order_of_a_query() {
+        let admin = create_schema("query_order").await;
+        let sql = "
+            CREATE TABLE orders AS
+                SELECT id, id % 7 AS position FROM generate_series(1, 100000) AS id;
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        // these settings make Postgres use several processes for the scan below the sort
+        let parallel = "?options=-c%20parallel_setup_cost%3D0%20-c%20parallel_tuple_cost%3D0%20\
+                        -c%20min_parallel_table_scan_size%3D0";
+        let query = "SELECT * FROM query_order.orders ORDER BY position, id DESC -- newest first";
+        let table = open(parallel, Some(query)).await.unwrap();
+        let batches = read(table, "SELECT id FROM data").await.unwrap();
+
+        let mut expected = (1..=100_000).collect::<Vec<_>>();
+        expected.sort_by_key(|id| (id % 7, -id));
+        assert!(ids(&batches) == expected, "the rows are in another order");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_a_filter_splits_a_table_unless_postgres_uses_an_index() {
+        let admin = create_schema("index_or_split").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+        let sql = "
+            CREATE INDEX ON orders (id);
+            ANALYZE orders;
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        let table = open("/index_or_split/orders", None).await.unwrap();
+        let context = SessionContext::new_with_config(partitions(8));
+        plan(&context, table, "SELECT * FROM data").await.unwrap();
+        for (filter, partitions, expected) in [
+            ("id = 1234", 1, vec![1234]),
+            (
+                "id IN (3, 1234, 2400) AND note <> 'hunter2'",
+                1,
+                vec![3, 1234, 2400],
+            ),
+            // every row is on its own page, so Postgres reads all pages for these
+            ("id = 1234 OR note = 'hunter2'", 3, vec![1234]),
+            ("id <= 2499 AND note <> 'hunter2'", 3, (1..=2499).collect()),
+        ] {
+            let sql = format!("SELECT id FROM data WHERE {filter}");
+            let (plan, printed) = physical_plan(&context, &sql).await;
+            let actual = plan.output_partitioning().partition_count();
+            assert_eq!(actual, partitions, "{filter}: {printed}");
+            assert!(!printed.contains("FilterExec"), "{filter}: {printed}");
+            let printed = format!("{printed} {plan:?}");
+            assert!(!printed.contains("hunter2"), "{printed}");
+            let batches = collect(plan, &context).await;
+            assert_eq!(sorted_ids(&batches), expected, "{filter}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_limit_applies_to_all_partitions_together() {
+        let admin = create_schema("limits").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+
+        for (sql, expected) in [
+            ("SELECT id FROM data LIMIT 7", 7),
+            (
+                "SELECT id FROM data WHERE id > 100 LIMIT 1200 OFFSET 5",
+                1200,
+            ),
+            ("SELECT id FROM data WHERE id > 2495 LIMIT 7", 5),
+        ] {
+            let table = open("/limits/orders", None).await.unwrap();
+            let context = SessionContext::new_with_config(partitions(8));
+            let data = plan(&context, table, sql).await.unwrap();
+            let batches = data.collect().await.unwrap();
+            let mut ids = sorted_ids(&batches);
+            ids.dedup();
+            assert_eq!(ids.len(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_a_filter_cannot_break_a_view_or_query() {
+        let admin = create_schema("protected_cast").await;
+        // Postgres applies a filter on `id` before the condition that protects the cast
+        let sql = "
+            CREATE TABLE codes AS
+                SELECT CASE WHEN n % 2 = 0 THEN n::text ELSE 'none' END AS code
+                FROM generate_series(1, 10) AS n;
+            CREATE VIEW numbers AS
+                SELECT code::int AS id
+                FROM codes
+                WHERE code IN (SELECT code FROM codes WHERE code <> 'none');
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        let query = Some("SELECT * FROM protected_cast.numbers");
+        for (suffix, query) in [("/protected_cast/numbers", None), ("", query)] {
+            let table = open(suffix, query).await.unwrap();
+            let batches = read(table, "SELECT id FROM data WHERE id > 4").await;
+            assert_eq!(sorted_ids(&batches.unwrap()), [6, 8, 10], "{suffix}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_a_filter_does_not_reach_another_server() {
+        let admin = create_schema("other_server").await;
+        // the other server is this one, where the names have a collation that the partition does not
+        let sql = "
+            CREATE COLLATION any_case (
+                provider = icu, locale = 'und-u-ks-level2', deterministic = false
+            );
+            CREATE TABLE remote (id int, name text COLLATE any_case);
+            INSERT INTO remote VALUES (1, 'bob'), (2, 'Bob');
+            CREATE EXTENSION postgres_fdw;
+            CREATE SERVER other_server FOREIGN DATA WRAPPER postgres_fdw OPTIONS (dbname 'postgres');
+            CREATE USER MAPPING FOR postgres SERVER other_server
+                OPTIONS (user 'postgres', password 'postgres');
+            CREATE TABLE people (id int, name text) PARTITION BY RANGE (id);
+            CREATE FOREIGN TABLE some_people PARTITION OF people DEFAULT SERVER other_server
+                OPTIONS (schema_name 'other_server', table_name 'remote');
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        for table in ["people", "some_people"] {
+            let table = open(&format!("/other_server/{table}"), None).await.unwrap();
+            let batches = read(table, "SELECT id FROM data WHERE name = 'bob'").await;
+            assert_eq!(sorted_ids(&batches.unwrap()), [1]);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_a_filter_allows_text_that_the_database_cannot_store() {
+        let admin = create_schema("latin1").await;
+        let sql = "
+            CREATE DATABASE latin1 TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'
+        ";
+        admin.batch_execute(sql).await.unwrap();
+        let sql = "CREATE TABLE orders AS SELECT 1 AS id, '\u{a3}5'::text AS price";
+        let admin = connect("latin1").await;
+        admin.batch_execute(sql).await.unwrap();
+
+        let mut reference = reference("postgres", "127.0.0.1", "/public/orders", None);
+        reference.database = "latin1".to_owned();
+        let password = Some(PASSWORD.to_vec());
+        let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
+            .await
+            .unwrap();
+        // LATIN1 has no euro sign
+        let sql = "SELECT id FROM data WHERE price <> '\u{20ac}5'";
+        assert_eq!(sorted_ids(&read(table, sql).await.unwrap()), [1]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn pushdown_of_a_filter_skips_rows_with_values_that_arrow_cannot_hold() {
+        let admin = create_schema("infinite").await;
+        let sql = "
+            CREATE TABLE contracts (id int, ends date, price numeric(12,2));
+            INSERT INTO contracts VALUES
+                (1, '2024-02-29', 5), (2, 'infinity', 5), (3, '2024-02-29', 'NaN');
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        let filter = "ends < '2025-01-01' AND price < 10";
+        let table = open("/infinite/contracts", None).await.unwrap();
+        let sql = format!("SELECT * FROM data WHERE {filter}");
+        assert_eq!(sorted_ids(&read(table, &sql).await.unwrap()), [1]);
+
+        let table = open("/infinite/contracts", None).await.unwrap();
+        let sql = "SELECT * FROM data WHERE ends > '2025-01-01'";
+        let error = message(read(table, sql).await.unwrap_err());
+        assert!(error.contains("infinite date"), "{error}");
     }
 
     /// Starts reading `query`, whose connections have the name `application`.

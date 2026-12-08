@@ -22,12 +22,12 @@ fn port() -> u16 {
 }
 
 fn url(path: &str) -> String {
-    format!("postgres://postgres@localhost:{}/{path}", port())
+    format!("postgres://postgres@127.0.0.1:{}/{path}", port())
 }
 
 async fn connect(database: &str) -> Client {
     let (client, connection) = Config::new()
-        .host("localhost")
+        .host("127.0.0.1")
         .port(port())
         .user("postgres")
         .password("postgres")
@@ -73,7 +73,7 @@ fn ids(batches: &[RecordBatch]) -> Vec<i32> {
 async fn the_password_can_be_in_the_home_directory() {
     let home = TempDir::new().unwrap();
     let passwords = home.path().join(".pgpass");
-    fs::write(&passwords, "localhost:*:postgres:postgres:postgres\n").unwrap();
+    fs::write(&passwords, "127.0.0.1:*:postgres:postgres:postgres\n").unwrap();
     fs::set_permissions(&passwords, fs::Permissions::from_mode(0o600)).unwrap();
 
     silk_chiffon()
@@ -312,7 +312,7 @@ async fn the_connection_limit_of_the_command_can_match_the_one_of_the_role() {
     admin.batch_execute(sql).await.unwrap();
     let table = |role: &str| {
         let path = "postgres/role_limit/orders";
-        format!("postgres://{role}@localhost:{}/{path}", port())
+        format!("postgres://{role}@127.0.0.1:{}/{path}", port())
     };
 
     for (role, limit) in [("one_connection", "1"), ("two_connections", "2")] {
