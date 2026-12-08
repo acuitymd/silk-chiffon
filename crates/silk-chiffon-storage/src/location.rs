@@ -72,16 +72,16 @@ impl Location {
 
         let url = if let Some(raw_path) = input.strip_prefix("file:///") {
             if raw_path.starts_with('/') {
-                return Err(StorageError::NonCanonicalFileUrl(input.to_owned()));
+                return Err(StorageError::NonCanonicalFileUrl(redact_passwords(input)));
             }
             parse_file_url(input, raw_path)?
         } else {
             match scheme_like_prefix(input)? {
                 Some(scheme) if scheme.eq_ignore_ascii_case("file") => {
-                    return Err(StorageError::NonCanonicalFileUrl(input.to_owned()));
+                    return Err(StorageError::NonCanonicalFileUrl(redact_passwords(input)));
                 }
                 Some(scheme) => parse_storage_url(input, scheme)?,
-                None => return Err(StorageError::UrlSchemeRequired(input.to_owned())),
+                None => return Err(StorageError::UrlSchemeRequired(redact_passwords(input))),
             }
         };
 
@@ -102,19 +102,51 @@ impl Location {
     }
 }
 
+/// Returns a location as it was written, unless it contains a password.
+///
+/// Use this to print a location that was not parsed successfully. It can be a database URL, which belongs
+/// to no storage backend and can have a password.
+pub fn redact_passwords(location: &str) -> String {
+    const REDACTED: &str = "REDACTED";
+    let Ok(mut url) = Url::parse(location) else {
+        // nothing says where the password of an invalid URL is, so print only the scheme
+        return match location.split_once("://") {
+            Some((scheme, rest)) if rest.contains(':') || rest.contains("password") => {
+                format!("{scheme}:{REDACTED}")
+            }
+            _ => location.to_owned(),
+        };
+    };
+    let in_user_part = url.password().is_some();
+    let in_query = url.query_pairs().any(|(name, _)| name == "password");
+    if !in_user_part && !in_query {
+        return location.to_owned();
+    }
+    if in_user_part {
+        url.set_password(Some(REDACTED))
+            .expect("a URL with a password has a host");
+    }
+    if in_query {
+        url.set_query(None);
+    }
+    url.into()
+}
+
 fn parse_storage_url(input: &str, scheme: &str) -> Result<Url, StorageError> {
     let normalized_scheme = scheme.to_ascii_lowercase();
     if scheme != normalized_scheme || !input.starts_with(&format!("{scheme}://")) {
         return Err(StorageError::NonCanonicalStorageUrl {
             scheme: normalized_scheme,
-            input: input.to_owned(),
+            input: redact_passwords(input),
         });
     }
     if !has_valid_percent_encoding(input) {
-        return Err(StorageError::InvalidPercentEncoding(input.to_owned()));
+        return Err(StorageError::InvalidPercentEncoding(redact_passwords(
+            input,
+        )));
     }
     if input.contains('#') {
-        return Err(StorageError::FragmentNotSupported(input.to_owned()));
+        return Err(StorageError::FragmentNotSupported(redact_passwords(input)));
     }
 
     let remainder = &input[scheme.len() + 3..];
@@ -125,24 +157,24 @@ fn parse_storage_url(input: &str, scheme: &str) -> Result<Url, StorageError> {
         .split_once('/')
         .map_or(authority_and_path, |(authority, _)| authority);
     if authority.contains('@') {
-        return Err(StorageError::UserInfoNotSupported(input.to_owned()));
+        return Err(StorageError::UserInfoNotSupported(redact_passwords(input)));
     }
     let raw_path = authority_and_path
         .split_once('/')
         .map_or("", |(_, raw_path)| raw_path);
 
     let url = Url::parse(input).map_err(|source| StorageError::InvalidUrl {
-        input: input.to_owned(),
+        input: redact_passwords(input),
         source,
     })?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(StorageError::UserInfoNotSupported(input.to_owned()));
+        return Err(StorageError::UserInfoNotSupported(redact_passwords(input)));
     }
     validate_canonical_url_path(input, raw_path, &url)?;
     if url.as_str() != input {
         return Err(StorageError::NonCanonicalStorageUrl {
             scheme: normalized_scheme,
-            input: input.to_owned(),
+            input: redact_passwords(input),
         });
     }
     Ok(url)
@@ -167,29 +199,31 @@ pub(crate) fn scheme_like_prefix(input: &str) -> Result<Option<&str>, StorageErr
         });
 
     if !is_scheme {
-        return Err(StorageError::AmbiguousLocation(input.to_owned()));
+        return Err(StorageError::AmbiguousLocation(redact_passwords(input)));
     }
     Ok(Some(scheme))
 }
 
 fn parse_file_url(input: &str, raw_path: &str) -> Result<Url, StorageError> {
     if !has_valid_percent_encoding(input) {
-        return Err(StorageError::InvalidPercentEncoding(input.to_owned()));
+        return Err(StorageError::InvalidPercentEncoding(redact_passwords(
+            input,
+        )));
     }
     if raw_path.contains('#') {
-        return Err(StorageError::FragmentNotSupported(input.to_owned()));
+        return Err(StorageError::FragmentNotSupported(redact_passwords(input)));
     }
     let raw_path = raw_path
         .split_once('?')
         .map_or(raw_path, |(before_query, _)| before_query);
 
     let url = Url::parse(input).map_err(|source| StorageError::InvalidUrl {
-        input: input.to_owned(),
+        input: redact_passwords(input),
         source,
     })?;
     validate_canonical_url_path(input, raw_path, &url)?;
     if url.as_str() != input {
-        return Err(StorageError::NonCanonicalFileUrl(input.to_owned()));
+        return Err(StorageError::NonCanonicalFileUrl(redact_passwords(input)));
     }
     url.to_file_path()
         .map_err(|()| StorageError::InvalidFilePath(PathBuf::from(input)))?;
@@ -199,7 +233,7 @@ fn parse_file_url(input: &str, raw_path: &str) -> Result<Url, StorageError> {
 
 fn validate_canonical_url_path(input: &str, raw_path: &str, url: &Url) -> Result<(), StorageError> {
     if url.path().strip_prefix('/').unwrap_or(url.path()) != raw_path {
-        return Err(StorageError::NonCanonicalUrlPath(input.to_owned()));
+        return Err(StorageError::NonCanonicalUrlPath(redact_passwords(input)));
     }
     Ok(())
 }

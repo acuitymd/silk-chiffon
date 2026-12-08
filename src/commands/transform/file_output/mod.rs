@@ -19,7 +19,7 @@ use silk_chiffon_core::{
 };
 use silk_chiffon_storage::{
     ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
-    StorageSession, UploadedObject,
+    StorageSession, UploadedObject, redact_passwords,
 };
 use tokio::task::JoinSet;
 
@@ -89,8 +89,10 @@ impl<'a> FileOutputBinder<'a> {
                 hashes,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
-                let location = LocationInput::parse(&reference)
-                    .with_context(|| format!("while parsing exact file output {reference:?}"))?;
+                let location = LocationInput::parse(&reference).with_context(|| {
+                    let reference = redact_passwords(&reference);
+                    format!("while parsing exact file output {reference:?}")
+                })?;
                 let target = self
                     .storage
                     .prepare_output_target(
@@ -130,8 +132,10 @@ impl<'a> FileOutputBinder<'a> {
                     );
                 }
 
-                let template = OutputTargetTemplate::new(pattern.clone())
-                    .with_context(|| format!("invalid file output template {pattern:?}"))?;
+                let template = OutputTargetTemplate::new(pattern.clone()).with_context(|| {
+                    let pattern = redact_passwords(&pattern);
+                    format!("invalid file output template {pattern:?}")
+                })?;
                 let mut referenced_fields = template
                     .referenced_fields()
                     .with_context(|| format!("invalid file output template {pattern:?}"))?;

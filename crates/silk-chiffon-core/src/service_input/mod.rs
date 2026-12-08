@@ -25,8 +25,8 @@ use anyhow::Result;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
 use futures::future::BoxFuture;
+use silk_chiffon_storage::redact_passwords;
 use thiserror::Error;
-use url::Url;
 
 /// Creates one logical input provider from a raw exact reference, the shared session, and typed
 /// command state.
@@ -200,32 +200,6 @@ pub struct ServiceInputProviderError {
     reference: String,
     #[source]
     source: anyhow::Error,
-}
-
-/// Returns the reference as written, unless it contains a password or is not a valid URL.
-fn redact_passwords(reference: &str) -> String {
-    const REDACTED: &str = "REDACTED";
-    match Url::parse(reference) {
-        Ok(mut url) => {
-            let in_user_part = url.password().is_some();
-            let in_query = url.query_pairs().any(|(name, _)| name == "password");
-            if !in_user_part && !in_query {
-                return reference.to_owned();
-            }
-            if in_user_part {
-                url.set_password(Some(REDACTED))
-                    .expect("a URL with a password has a host");
-            }
-            if in_query {
-                url.set_query(None);
-            }
-            url.into()
-        }
-        Err(_) => {
-            let scheme = reference.split_once(':').map_or("", |(scheme, _)| scheme);
-            format!("{scheme}:{REDACTED}")
-        }
-    }
 }
 
 fn valid_name(name: &str) -> bool {

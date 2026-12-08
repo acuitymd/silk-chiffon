@@ -263,22 +263,39 @@ fn registered_arguments_are_present_in_help_and_completions() {
     assert!(!completions.contains("--postgres-"));
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(feature = "local-bare-paths")]
 #[tokio::test]
-async fn a_rejected_service_input_pattern_does_not_print_its_password() {
-    let cli = Cli::try_parse_from([
-        "silk-chiffon",
-        "transform",
-        "--from-pattern",
-        "postgres://reader:secret@db.example.com/sales",
-        "--to",
-        "output.arrow",
-    ])
-    .unwrap();
+async fn errors_do_not_print_the_password_of_a_url() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let input = temp_dir.path().join("input.parquet");
+    let batch = TestBatch::simple_with(&[1], &["a"]);
+    TestFile::write_parquet_batch(&input, &batch);
+    let input = input.to_str().unwrap();
 
-    let error = format!("{:?}", cli.command.execute().await.unwrap_err());
-    assert!(error.contains("does not support --from-pattern"), "{error}");
-    assert!(!error.contains("secret"), "{error}");
+    for url in [
+        "postgres://reader:secret@db.example.com/sales/public/orders",
+        "POSTGRES://reader:secret@db.example.com/sales/public/orders",
+        "POSTGRES://db.example.com/sales/public/orders?password=secret",
+        // not a valid URL, because `secret` is where the port belongs
+        "postgres://reader:secret#1@db.example.com/sales/public/orders",
+    ] {
+        for arguments in [
+            vec!["detect", url],
+            vec!["inspect", "parquet", url],
+            vec!["transform", "--from", url, "--to", "output.arrow"],
+            vec!["transform", "--from-pattern", url, "--to", "output.arrow"],
+            vec!["transform", "--from", input, "--to", url],
+            vec!["transform", "--from", input, "--to-many", url, "--by", "id"],
+        ] {
+            let command = ["silk-chiffon"].iter().chain(&arguments);
+            let error = match Cli::try_parse_from(command) {
+                Ok(cli) => cli.command.execute().await.unwrap_err(),
+                Err(error) => error.into(),
+            };
+            let printed = format!("{error}\n{error:?}\n{error:#?}");
+            assert!(!printed.contains("secret"), "{arguments:?}: {printed}");
+        }
+    }
 }
 
 #[cfg(feature = "local-bare-paths")]
