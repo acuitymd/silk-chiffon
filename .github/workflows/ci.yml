@@ -110,3 +110,37 @@ jobs:
 
       - name: Run tests
         run: cargo nextest run --workspace --all-features --locked
+
+  postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Remove other Rust toolchains
+        # rust-cache hashes every installed toolchain into its key, so the runner
+        # image's preinstalled stable would change the key on each image update
+        run: |
+          active="$(rustup show active-toolchain | cut -d' ' -f1)"
+          for toolchain in $(rustup toolchain list --quiet); do
+            if [ "$toolchain" != "$active" ]; then
+              rustup toolchain uninstall "$toolchain"
+            fi
+          done
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,nextest,uv
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # These tests use the same dependencies as the test job, which builds and saves all of them.
+          shared-key: "ci-tests-ubuntu-latest"
+          save-if: false
+
+      - name: Run the tests that need Postgres 14 and 19
+        run: just test-postgres
