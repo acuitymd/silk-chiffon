@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use arrow::{
     array::{Int32Array, RecordBatch},
     datatypes::{DataType, Field, Schema},
@@ -90,6 +90,111 @@ fn service_input_keeps_typed_state_with_its_provider_function() {
     assert_eq!(definition.name(), "test-input");
     assert_eq!(definition.schemes(), ["svc-in"]);
     assert_eq!(provider.schema().field(0).name(), "value");
+}
+
+fn fail_to_create_provider<'a>(
+    _reference: &'a str,
+    _session: &'a SessionContext,
+    _state: &'a (),
+) -> BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
+    Box::pin(async { bail!("no such table") })
+}
+
+/// Returns the reference as the error for a failed provider prints it.
+fn printed_reference(reference: &str) -> String {
+    let definition = ServiceInputDefinition::without_args(fail_to_create_provider)
+        .name("test-input")
+        .schemes(["svc"])
+        .build()
+        .unwrap();
+    let matches = Command::new("test").get_matches_from(["test"]);
+    let error = futures::executor::block_on(
+        definition
+            .bind(&matches)
+            .unwrap()
+            .create_input_provider(reference, &SessionContext::new()),
+    )
+    .unwrap_err();
+
+    let printed = error.to_string();
+    let reference = printed
+        .strip_prefix("service input \"test-input\" failed to create a provider for \"")
+        .and_then(|printed| printed.strip_suffix("\": no such table"))
+        .unwrap_or_else(|| panic!("unexpected message: {printed}"));
+    // the host prints errors with their debug output too
+    assert!(format!("{error:?}").contains(reference));
+    reference.to_owned()
+}
+
+#[test]
+fn provider_errors_print_references_without_passwords_unchanged() {
+    for reference in [
+        "bqs:///projects/example.com:project/datasets/dataset/tables/t@1?snapshot=2026-08-15T10:20:30Z",
+        "bqs:///projects/project/datasets/dataset/tables/T%C3%A4ble%ZZ?location=US&location=EU",
+        "svc://reader@db.example.com:5432/sales/public/orders?sslmode=require#x",
+        "svc://[::1]:5432/sales",
+        "svc://db.example.com/sales/public/t@ble",
+        "svc://db.example.com/sales?options=-c%20password_encryption%3Dmd5",
+        "svc:orders",
+    ] {
+        assert_eq!(printed_reference(reference), reference);
+    }
+}
+
+#[test]
+fn provider_errors_redact_only_the_password_of_a_valid_reference() {
+    for (reference, printed) in [
+        (
+            "svc://reader:hunter2@db.example.com:5432/sales/public/orders?sslmode=require",
+            "svc://reader:<redacted>@db.example.com:5432/sales/public/orders?sslmode=require",
+        ),
+        (
+            "svc://db.example.com/sales?connect_timeout=5&password=hunter2&sslmode=require",
+            "svc://db.example.com/sales?connect_timeout=5&password=<redacted>&sslmode=require",
+        ),
+        (
+            "svc://db.example.com/sales?Pass%77ord=hunter2",
+            "svc://db.example.com/sales?Pass%77ord=<redacted>",
+        ),
+        (
+            "svc://reader:hunter2@db.example.com/sales?sslpassword=hunter2",
+            "svc://reader:<redacted>@db.example.com/sales?sslpassword=<redacted>",
+        ),
+    ] {
+        assert_eq!(printed_reference(reference), printed);
+    }
+}
+
+#[test]
+fn provider_errors_redact_passwords_in_malformed_references() {
+    for reference in [
+        "svc://reader:x/hunter2@db.example.com/sales",
+        "svc://reader:x?hunter2@db.example.com/sales",
+        "svc://reader:x#hunter2@db.example.com/sales",
+        "svc://reader:x@hunter2@db.example.com/sales",
+        "svc://reader:x@y/hunter2@db.example.com/sales",
+        "svc://reader:x?a=b@db.example.com/sales?password=hunter2",
+        // these read as a valid host and port
+        "svc://reader:/hunter2@db.example.com/sales",
+        "svc://reader:12/hunter2@db.example.com/sales",
+        "svc://reader:12?hunter2@db.example.com/sales",
+        // the host or its `@` is missing
+        "svc://reader:hunter2",
+        "svc://reader:hunter2%40db.example.com/sales",
+        // the wrong number of slashes
+        "svc:reader:hunter2@db.example.com/sales",
+        "svc:/reader:hunter2@db.example.com/sales",
+        "svc:///reader:hunter2@db.example.com/sales",
+        "svc://db example/sales?password=hunter2",
+        "svc://db.example.com/sales?password=x@hunter2",
+        "svc://db.example.com/sales?password=x?hunter2",
+        "svc://db.example.com/sales?password=x#hunter2",
+        "svc://db.example.com/sales?password=x&hunter2&sslmode=require",
+        "svc://db.example.com/sales?password%3Dhunter2",
+    ] {
+        let printed = printed_reference(reference);
+        assert!(!printed.contains("hunter2"), "{printed}");
+    }
 }
 
 #[test]

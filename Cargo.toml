@@ -5,6 +5,7 @@ members = [
   "crates/silk-chiffon-format-parquet",
   "crates/silk-chiffon-format-vortex",
   "crates/silk-chiffon-input-bigquery",
+  "crates/silk-chiffon-input-postgres",
   "crates/silk-chiffon-inspection-output",
   "crates/silk-chiffon-storage",
   "crates/silk-chiffon-test-support",

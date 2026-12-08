@@ -5244,6 +5244,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "silk-chiffon-input-postgres"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "datafusion",
+ "futures",
+ "percent-encoding",
+ "silk-chiffon-core",
+ "thiserror",
+ "url",
+]
+
+[[package]]
 name = "silk-chiffon-inspection-output"
 version = "0.1.0"
 dependencies = [

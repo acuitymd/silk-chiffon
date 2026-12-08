@@ -1,0 +1,24 @@
+[package]
+name = "silk-chiffon-input-postgres"
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+description = "Postgres input for Silk Chiffon"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+percent-encoding = "^2.3.2"
+silk-chiffon-core = { path = "../silk-chiffon-core" }
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

@@ -7,6 +7,9 @@ use std::{
 
 use serde_json::Value;
 
+const SERVICE_INPUT_PACKAGES: [&str; 2] =
+    ["silk-chiffon-input-bigquery", "silk-chiffon-input-postgres"];
+
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Dependency {
     name: String,
@@ -84,6 +87,7 @@ fn workspace_contains_foundation_packages() {
     assert!(packages.contains_key("silk-chiffon-format-parquet"));
     assert!(packages.contains_key("silk-chiffon-format-vortex"));
     assert!(packages.contains_key("silk-chiffon-input-bigquery"));
+    assert!(packages.contains_key("silk-chiffon-input-postgres"));
     assert!(packages.contains_key("silk-chiffon-inspection-output"));
     assert!(packages.contains_key("silk-chiffon-test-support"));
 }
@@ -98,21 +102,28 @@ fn root_defaults_compose_every_input_provider() {
 }
 
 #[test]
-fn bigquery_input_dependencies_point_toward_foundation_crates() {
+fn service_input_dependencies_point_toward_foundation_crates() {
     let packages = workspace_packages();
-    let connector = packages
-        .get("silk-chiffon-input-bigquery")
-        .expect("BigQuery input should be a workspace package");
+    for package in SERVICE_INPUT_PACKAGES {
+        let connector = packages
+            .get(package)
+            .unwrap_or_else(|| panic!("{package} should be a workspace package"));
 
-    assert!(connector.contains(&Dependency {
-        name: "silk-chiffon-core".to_owned(),
-        kind: None,
-    }));
-    assert!(connector.iter().all(|dependency| {
-        dependency.name != "silk_chiffon"
-            && dependency.name != "silk-chiffon-storage"
-            && !dependency.name.starts_with("silk-chiffon-format-")
-    }));
+        assert!(connector.contains(&Dependency {
+            name: "silk-chiffon-core".to_owned(),
+            kind: None,
+        }));
+        assert!(
+            connector.iter().all(|dependency| {
+                dependency.name != "silk_chiffon"
+                    && dependency.name != "silk-chiffon-storage"
+                    && dependency.name != "object_store"
+                    && !dependency.name.starts_with("silk-chiffon-format-")
+                    && !SERVICE_INPUT_PACKAGES.contains(&dependency.name.as_str())
+            }),
+            "{package} must depend only on foundation crates"
+        );
+    }
 }
 
 #[test]
@@ -330,8 +341,6 @@ fn root_no_longer_owns_vortex() {
 #[test]
 fn workspace_dependency_directions_match_runtime_ownership() {
     let packages = workspace_packages();
-    let forbidden_format_dependencies = ["silk_chiffon", "silk-chiffon-input-bigquery"];
-
     for package in [
         "silk-chiffon-format-arrow",
         "silk-chiffon-format-parquet",
@@ -339,7 +348,8 @@ fn workspace_dependency_directions_match_runtime_ownership() {
     ] {
         let dependencies = packages.get(package).unwrap();
         assert!(dependencies.iter().all(|dependency| {
-            !forbidden_format_dependencies.contains(&dependency.name.as_str())
+            dependency.name != "silk_chiffon"
+                && !SERVICE_INPUT_PACKAGES.contains(&dependency.name.as_str())
         }));
     }
 
@@ -347,7 +357,7 @@ fn workspace_dependency_directions_match_runtime_ownership() {
     assert!(inspection.iter().all(|dependency| {
         dependency.name != "silk_chiffon"
             && dependency.name != "silk-chiffon-core"
-            && dependency.name != "silk-chiffon-input-bigquery"
+            && !SERVICE_INPUT_PACKAGES.contains(&dependency.name.as_str())
             && !dependency.name.starts_with("silk-chiffon-format-")
     }));
 
@@ -355,15 +365,7 @@ fn workspace_dependency_directions_match_runtime_ownership() {
     assert!(support.iter().all(|dependency| {
         dependency.name != "silk_chiffon"
             && dependency.name != "silk-chiffon-core"
-            && dependency.name != "silk-chiffon-input-bigquery"
-            && !dependency.name.starts_with("silk-chiffon-format-")
-    }));
-
-    let bigquery = packages.get("silk-chiffon-input-bigquery").unwrap();
-    assert!(bigquery.iter().all(|dependency| {
-        dependency.name != "silk_chiffon"
-            && dependency.name != "silk-chiffon-storage"
-            && dependency.name != "object_store"
+            && !SERVICE_INPUT_PACKAGES.contains(&dependency.name.as_str())
             && !dependency.name.starts_with("silk-chiffon-format-")
     }));
 }
@@ -387,24 +389,24 @@ fn root_composes_formats_only_through_registered_definitions() {
 }
 
 #[test]
-fn service_input_connector_does_not_impersonate_file_storage() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates")
-        .join("silk-chiffon-input-bigquery");
-    for path in source_files_below(&root) {
-        let source = fs::read_to_string(&path).unwrap();
-        for forbidden in [
-            "silk_chiffon_storage",
-            "object_store::",
-            "LocationInput",
-            "LocationPattern",
-            "InputObject",
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "BigQuery connector contains file-storage term {forbidden:?} in {}",
-                path.display()
-            );
+fn service_input_connectors_do_not_impersonate_file_storage() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates");
+    for package in SERVICE_INPUT_PACKAGES {
+        for path in source_files_below(&crates.join(package)) {
+            let source = fs::read_to_string(&path).unwrap();
+            for forbidden in [
+                "silk_chiffon_storage",
+                "object_store::",
+                "LocationInput",
+                "LocationPattern",
+                "InputObject",
+            ] {
+                assert!(
+                    !source.contains(forbidden),
+                    "{package} contains file-storage term {forbidden:?} in {}",
+                    path.display()
+                );
+            }
         }
     }
 }
