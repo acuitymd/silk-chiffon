@@ -4,7 +4,9 @@
 //! reads remain private to this crate.
 
 mod args;
+mod decode;
 mod reference;
+mod types;
 
 use std::sync::Arc;
 

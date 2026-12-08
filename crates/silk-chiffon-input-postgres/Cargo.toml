@@ -12,13 +12,21 @@ description = "Postgres input for Silk Chiffon"
 
 [dependencies]
 anyhow.workspace = true
+arrow.workspace = true
+arrow-schema = { version = "^60.2.0", features = ["canonical_extension_types"] }
 clap.workspace = true
 datafusion.workspace = true
+fastnum = { version = "^0.7.5", features = ["tokio-postgres"] }
 futures.workspace = true
 percent-encoding = "^2.3.2"
+postgres-protocol = "^0.6.13"
 silk-chiffon-core = { path = "../silk-chiffon-core" }
 thiserror.workspace = true
+tokio-postgres = "^0.7.19"
 url.workspace = true
+
+[dev-dependencies]
+rand = "^0.10.4"
 
 [lints]
 workspace = true
