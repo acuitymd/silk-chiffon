@@ -104,6 +104,11 @@ benchmark-bigquery *args: build-native test-bigquery-benchmark
 benchmark-export *args:
     uv run scripts/bench_export.py "$@"
 
+# time reads of a Postgres table against psql; see scripts/bench_postgres.py
+[positional-arguments]
+benchmark-postgres *args:
+    uv run scripts/bench_postgres.py "$@"
+
 test-cloud-live-soak:
     cargo test --test cloud_live_soak live_seeded_mixed_input_cross_provider_soak -- --ignored --exact --nocapture
 
