@@ -276,6 +276,67 @@ async fn preserving_the_input_order_keeps_the_order_of_a_query() {
 
 #[tokio::test]
 #[ignore = "needs the server from `just test-postgres`"]
+async fn preserving_the_input_order_keeps_the_page_order_of_a_table() {
+    let admin = connect("postgres").await;
+    // more than 2,000 pages, which are three tasks
+    let sql = "
+        CREATE SCHEMA page_order;
+        CREATE TABLE page_order.orders AS
+            SELECT id FROM generate_series(1, 500000) AS id ORDER BY id % 7, id DESC;
+    ";
+    admin.batch_execute(sql).await.unwrap();
+
+    // these settings make Postgres use several processes for one statement, which mixes up its rows
+    let parallel = "?options=-c%20parallel_setup_cost%3D0%20-c%20parallel_tuple_cost%3D0";
+    let table = url(&format!("postgres/page_order/orders{parallel}"));
+    let batches = transform(&["--from", &table, "--preserve-input-order"]);
+
+    let mut expected = (1..=500_000).collect::<Vec<_>>();
+    expected.sort_by_key(|id| (id % 7, -id));
+    assert!(ids(&batches) == expected, "the rows are in another order");
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn the_connection_limit_of_the_command_can_match_the_one_of_the_role() {
+    let admin = connect("postgres").await;
+    let sql = "
+        CREATE SCHEMA role_limit;
+        CREATE TABLE role_limit.orders AS SELECT id FROM generate_series(1, 500000) AS id;
+        CREATE ROLE one_connection LOGIN PASSWORD 'postgres' CONNECTION LIMIT 1;
+        CREATE ROLE two_connections LOGIN PASSWORD 'postgres' CONNECTION LIMIT 2;
+        CREATE ROLE two_more_connections LOGIN PASSWORD 'postgres' CONNECTION LIMIT 2;
+        GRANT USAGE ON SCHEMA role_limit TO PUBLIC;
+        GRANT SELECT ON role_limit.orders TO PUBLIC;
+    ";
+    admin.batch_execute(sql).await.unwrap();
+    let table = |role: &str| {
+        let path = "postgres/role_limit/orders";
+        format!("postgres://{role}@localhost:{}/{path}", port())
+    };
+
+    for (role, limit) in [("one_connection", "1"), ("two_connections", "2")] {
+        let flag = "--postgres-max-connections";
+        let batches = transform(&["--from", &table(role), flag, limit]);
+        let mut ids = ids(&batches);
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(1..=500_000), "{role}");
+    }
+
+    let directory = TempDir::new().unwrap();
+    silk_chiffon()
+        .args(["transform", "--from", &table("two_more_connections")])
+        .args(["--target-partitions", "4"])
+        .arg("--to")
+        .arg(directory.path().join("output.arrow"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("too many connections for role"))
+        .stderr(predicate::str::contains("--postgres-max-connections"));
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
 async fn one_query_reads_every_database() {
     let admin = connect("postgres").await;
     for (database, id) in [("first_shop", 1), ("second_shop", 2)] {

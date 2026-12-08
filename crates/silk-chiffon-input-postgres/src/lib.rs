@@ -12,6 +12,7 @@ mod password;
 mod provider;
 mod reference;
 mod session;
+mod tasks;
 #[cfg(test)]
 mod test_postgres;
 mod tls;
@@ -47,7 +48,13 @@ fn create_provider<'a>(
         let reference =
             PostgresReference::parse(reference, args.query.as_deref(), |name| std::env::var(name))?;
         let password = find_password(&reference, |name| std::env::var_os(name));
-        let table = PostgresTable::open(reference, password, args.enable_row_security).await?;
+        let table = PostgresTable::open(
+            reference,
+            password,
+            args.enable_row_security,
+            args.max_connections,
+        )
+        .await?;
         Ok(Arc::new(table) as Arc<dyn TableProvider>)
     })
 }

@@ -46,6 +46,7 @@ const RELATION_SQL: &str = "
         relation.relkind,
         pg_relation_size(relation.oid) / current_setting('block_size')::bigint AS pages,
         has_table_privilege(relation.oid, 'SELECT') AS can_select_table,
+        relation.relhassubclass,
         current_setting('server_version_num')::int AS server_version,
         ARRAY(
             SELECT attnum
@@ -66,7 +67,6 @@ const RELATION_SQL: &str = "
     WHERE relation.oid = $1::text::regclass
 ";
 
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing splits a table yet"))]
 pub(crate) struct DescribedSource {
     pub(crate) schema: SchemaRef,
     /// The Postgres type of each field in `schema`.
@@ -76,14 +76,16 @@ pub(crate) struct DescribedSource {
 }
 
 /// The facts that decide whether a relation can be read in page ranges.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing splits a table yet"))]
+#[derive(Debug)]
 pub(crate) struct Relation {
     /// `pg_class.relkind`, such as `r` for an ordinary table and `m` for a materialized view.
     pub(crate) kind: char,
     /// The size on disk, which can include unused pages at the end.
-    pub(crate) pages: i64,
+    pub(crate) pages: usize,
     /// Whether the role can select from the whole table, and not only from some of its columns.
     pub(crate) can_select_table: bool,
+    /// Whether other tables or partitions inherit from this one, or did before.
+    pub(crate) has_children: bool,
     /// `server_version_num`, such as 140025 for Postgres 14.25.
     pub(crate) server_version: i32,
 }
@@ -145,8 +147,9 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
         types: postgres_types(statement.columns()),
         relation: Some(Relation {
             kind: char::from(row.get::<_, i8>("relkind").cast_unsigned()),
-            pages: row.get("pages"),
+            pages: usize::try_from(row.get::<_, i64>("pages"))?,
             can_select_table: row.get("can_select_table"),
+            has_children: row.get("relhassubclass"),
             server_version: row.get("server_version"),
         }),
     })
@@ -344,7 +347,7 @@ mod tests {
         let server_version = row.get::<_, i32>(0);
         // the text of a ctid is (page,row), and pages start at 0
         let last_page = row.get::<_, &str>(1)[1..].split(',').next().unwrap();
-        let last_page = last_page.parse::<i64>().unwrap();
+        let last_page = last_page.parse::<usize>().unwrap();
 
         for (table, kind, can_select_table) in [
             ("orders", 'r', false),
