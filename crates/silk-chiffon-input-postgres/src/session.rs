@@ -27,6 +27,7 @@ pub(crate) struct Session {
         expect(dead_code, reason = "the COPY reader is not written yet")
     )]
     pub(crate) tls: MakeRustlsConnect,
+    enable_row_security: bool,
 }
 
 impl Session {
@@ -46,18 +47,34 @@ impl Session {
             .context("cannot connect to Postgres")?;
         let connection = tokio::spawn(connection);
 
-        let row_security = if enable_row_security { "on" } else { "off" };
-        client
+        let session = Self {
+            client,
+            connection,
+            tls,
+            enable_row_security,
+        };
+        session.begin().await?;
+        Ok(session)
+    }
+
+    /// Replaces the transaction with a new one, which has a new snapshot and no locks.
+    pub(crate) async fn begin_again(&self) -> Result<()> {
+        self.client.batch_execute("ROLLBACK").await?;
+        self.begin().await
+    }
+
+    async fn begin(&self) -> Result<()> {
+        let row_security = if self.enable_row_security {
+            "on"
+        } else {
+            "off"
+        };
+        self.client
             .batch_execute(&format!(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL row_security = {row_security}"
             ))
             .await
-            .context("cannot begin a Postgres transaction")?;
-        Ok(Self {
-            client,
-            connection,
-            tls,
-        })
+            .context("cannot begin a Postgres transaction")
     }
 }
 

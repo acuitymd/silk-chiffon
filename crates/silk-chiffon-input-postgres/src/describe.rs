@@ -5,13 +5,36 @@ use std::{collections::HashSet, sync::Arc};
 use anyhow::{Context, Result, bail};
 use arrow::datatypes::{Schema, SchemaRef};
 use postgres_protocol::escape::escape_identifier;
-use tokio_postgres::{Client, Column, types::Type};
+use tokio_postgres::{Column, types::Type};
 
 use crate::{
     reference::Source,
     session::Session,
     types::{UnsupportedType, arrow_field},
 };
+
+/// Returns whether the definition of a relation that the transaction has locked changed after the
+/// transaction's snapshot.
+///
+/// The snapshot decides which version of a relation's rows in `pg_class` and `pg_attribute` this
+/// sees, and has none for a relation that was created later. `currtid2` ignores the snapshot and
+/// returns the latest committed version. Postgres does not document it, but `pg_relation_filenode`,
+/// which it does document, would not show that a column was added.
+const CHANGED_SINCE_SNAPSHOT_SQL: &str = "
+    SELECT EXISTS (
+        SELECT
+        FROM pg_catalog.pg_locks AS held
+        LEFT JOIN pg_catalog.pg_class AS relation ON relation.oid = held.relation
+        LEFT JOIN pg_catalog.pg_attribute AS attribute ON attribute.attrelid = held.relation
+        WHERE held.pid = pg_backend_pid()
+            AND held.locktype = 'relation'
+            AND (
+                relation.oid IS NULL
+                OR currtid2('pg_catalog.pg_class', relation.ctid) <> relation.ctid
+                OR currtid2('pg_catalog.pg_attribute', attribute.ctid) <> attribute.ctid
+            )
+    )
+";
 
 /// Returns one row about the relation whose quoted name is `$1`.
 ///
@@ -67,23 +90,48 @@ pub(crate) struct Relation {
 
 /// Describes a source without reading it.
 ///
-/// The session's transaction keeps a lock on the source's tables, so their columns cannot change
-/// until the session is dropped.
+/// This can replace the session's transaction. The last one keeps a lock on the source's tables and
+/// partitions, so nobody can truncate them or change their columns until the session is dropped.
 #[cfg_attr(not(test), expect(dead_code, reason = "nothing reads a source yet"))]
 pub(crate) async fn describe(session: &Session, source: &Source) -> Result<DescribedSource> {
     match source {
-        Source::Table { schema, table } => describe_table(&session.client, schema, table)
+        Source::Table { schema, table } => describe_table(session, schema, table)
             .await
             .context("cannot describe the Postgres table"),
-        Source::Query(query) => describe_query(&session.client, query)
+        Source::Query(query) => describe_query(session, query)
             .await
             .context("cannot describe the result of --postgres-query"),
     }
 }
 
-async fn describe_table(client: &Client, schema: &str, table: &str) -> Result<DescribedSource> {
+/// Locks the relations that `select` reads, and begins new transactions until the snapshot includes
+/// the latest change to their definitions.
+///
+/// Postgres takes the snapshot before it waits for a lock. It then reads the rows of the snapshot
+/// with the current definition of the table. If the lock belonged to a transaction that truncated
+/// the table and filled it again, there are no such rows, and the result is empty without an error.
+async fn lock_relations(session: &Session, select: &str) -> Result<()> {
+    loop {
+        // preparing the statement would not lock partitions, which only the planner looks up
+        let explain = format!("EXPLAIN {select}");
+        session.client.execute_typed(&explain, &[]).await?;
+        let row = session
+            .client
+            .query_one(CHANGED_SINCE_SNAPSHOT_SQL, &[])
+            .await?;
+        if !row.get::<_, bool>(0) {
+            return Ok(());
+        }
+        // another round needs another change that commits in the meantime, so this needs no limit
+        session.begin_again().await?;
+    }
+}
+
+async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<DescribedSource> {
     let name = format!("{}.{}", escape_identifier(schema), escape_identifier(table));
-    // this takes the lock, so it has to come before the catalog query
+    // without columns, this works for a role that can select only some of them
+    lock_relations(session, &format!("SELECT FROM {name}")).await?;
+    let client = &session.client;
     let statement = client.prepare(&format!("SELECT * FROM {name}")).await?;
     let row = client.query_one(RELATION_SQL, &[&name]).await?;
 
@@ -105,9 +153,10 @@ async fn describe_table(client: &Client, schema: &str, table: &str) -> Result<De
     })
 }
 
-async fn describe_query(client: &Client, query: &str) -> Result<DescribedSource> {
+async fn describe_query(session: &Session, query: &str) -> Result<DescribedSource> {
+    lock_relations(session, query).await?;
     // the server accepts one complete statement here, so the query cannot end a COPY (...) early
-    let statement = client.prepare(query).await?;
+    let statement = session.client.prepare(query).await?;
     let mut names = HashSet::new();
     for column in statement.columns() {
         if !names.insert(column.name()) {
@@ -152,9 +201,10 @@ fn postgres_types(columns: &[Column]) -> Vec<Type> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use tokio::time::{sleep, timeout};
     use tokio_postgres::error::SqlState;
 
     use super::*;
@@ -227,9 +277,10 @@ mod tests {
             CREATE TABLE parent (id int NOT NULL);
             CREATE TABLE child () INHERITS (parent);
 
-            CREATE FOREIGN DATA WRAPPER nullability;
-            CREATE SERVER nullability FOREIGN DATA WRAPPER nullability;
-            CREATE FOREIGN TABLE remote (id int NOT NULL) SERVER nullability;
+            CREATE EXTENSION file_fdw;
+            CREATE SERVER nullability FOREIGN DATA WRAPPER file_fdw;
+            CREATE FOREIGN TABLE remote (id int NOT NULL) SERVER nullability
+                OPTIONS (filename '/dev/null');
 
             CREATE TABLE unchecked (id int);
             INSERT INTO unchecked VALUES (NULL);
@@ -373,6 +424,171 @@ mod tests {
         drop(session);
         let alter = "SET lock_timeout = '30s'; ALTER TABLE orders ADD COLUMN note text";
         admin.batch_execute(alter).await.unwrap();
+    }
+
+    /// Describes `orders` as a table and as a query while another transaction runs `change`, which
+    /// commits as soon as the session waits for its lock.
+    ///
+    /// `setup` and `change` have to leave 1,000 rows with a `total` of 2.
+    async fn assert_reads_the_committed_change(name: &str, setup: &str, change: &str) {
+        for source in ["table", "query"] {
+            let schema = format!("{name}_{source}");
+            let admin = create_schema(&schema).await;
+            admin.batch_execute(setup).await.unwrap();
+            admin
+                .batch_execute(&format!("BEGIN; {change}"))
+                .await
+                .unwrap();
+
+            let (path, query) = if source == "table" {
+                (format!("/{schema}/orders"), None)
+            } else {
+                (
+                    String::new(),
+                    Some(format!("SELECT * FROM {schema}.orders")),
+                )
+            };
+            let reference = reference("postgres", "localhost", &path, query.as_deref());
+            let session = Session::open(&reference, Some(PASSWORD), false)
+                .await
+                .unwrap();
+            let commit_when_the_session_waits = async {
+                let blocks_a_session = "SELECT EXISTS (
+                    SELECT FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))
+                )";
+                while !admin
+                    .query_one(blocks_a_session, &[])
+                    .await?
+                    .get::<_, bool>(0)
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                Ok(admin.batch_execute("COMMIT").await?)
+            };
+            let both = async {
+                tokio::try_join!(
+                    describe(&session, &reference.source),
+                    commit_when_the_session_waits
+                )
+            };
+            let (described, ()) = timeout(Duration::from_secs(10), both)
+                .await
+                .unwrap_or_else(|_| panic!("{source}: the session did not wait for the change"))
+                .unwrap_or_else(|error| panic!("{source}: {error:#}"));
+
+            assert!(described.schema.field_with_name("total").is_ok());
+            let sql = format!(
+                "SELECT
+                    count(*),
+                    sum(total)::bigint,
+                    current_setting('transaction_isolation'),
+                    current_setting('transaction_read_only'),
+                    current_setting('row_security')
+                FROM {schema}.orders"
+            );
+            let row = session.client.query_one(&sql, &[]).await.unwrap();
+            let rows_and_total = (row.get::<_, i64>(0), row.get::<_, Option<i64>>(1));
+            assert_eq!(rows_and_total, (1000, Some(2000)), "{source}");
+            let settings = [2, 3, 4].map(|index| row.get::<_, &str>(index));
+            assert_eq!(settings, ["repeatable read", "on", "off"], "{source}");
+        }
+    }
+
+    const ORDERS: &str =
+        "CREATE TABLE orders AS SELECT id, 1 AS total FROM generate_series(1, 1000) AS id";
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_table_that_is_truncated_and_filled_again_has_its_new_rows() {
+        let change = "
+            TRUNCATE orders;
+            INSERT INTO orders SELECT id, 2 FROM generate_series(1, 1000) AS id;
+        ";
+        assert_reads_the_committed_change("truncated", ORDERS, change).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_table_that_another_one_replaces_has_the_rows_of_the_new_one() {
+        let change = "
+            CREATE TABLE new_orders AS SELECT id, 2 AS total FROM orders;
+            DROP TABLE orders;
+            ALTER TABLE new_orders RENAME TO orders;
+        ";
+        assert_reads_the_committed_change("replaced", ORDERS, change).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_that_is_truncated_and_filled_again_has_its_new_rows() {
+        let setup = "
+            CREATE TABLE orders (id int, total int) PARTITION BY RANGE (id);
+            CREATE TABLE first_orders PARTITION OF orders FOR VALUES FROM (1) TO (501);
+            CREATE TABLE other_orders PARTITION OF orders DEFAULT;
+            INSERT INTO orders SELECT id, 2 FROM generate_series(1, 1000) AS id;
+        ";
+        let change = "
+            TRUNCATE first_orders;
+            INSERT INTO orders SELECT id, 2 FROM generate_series(1, 500) AS id;
+        ";
+        assert_reads_the_committed_change("partition", setup, change).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_column_that_is_added_and_filled_has_its_values() {
+        let setup = "CREATE TABLE orders AS SELECT id FROM generate_series(1, 1000) AS id";
+        let change = "
+            ALTER TABLE orders ADD COLUMN total int;
+            UPDATE orders SET total = 2;
+        ";
+        assert_reads_the_committed_change("added_column", setup, change).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_column_that_is_filled_and_renamed_has_its_values() {
+        let setup = "
+            CREATE TABLE orders AS
+                SELECT id, 1 AS total, NULL::int AS new_total
+                FROM generate_series(1, 1000) AS id
+        ";
+        let change = "
+            UPDATE orders SET new_total = 2;
+            ALTER TABLE orders DROP COLUMN total;
+            ALTER TABLE orders RENAME COLUMN new_total TO total;
+        ";
+        assert_reads_the_committed_change("renamed_column", setup, change).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn rows_that_are_inserted_after_the_snapshot_do_not_restart_the_transaction() {
+        let admin = create_schema("inserted").await;
+        admin.batch_execute(ORDERS).await.unwrap();
+        let reference = reference("postgres", "localhost", "/inserted/orders", None);
+        let session = Session::open(&reference, Some(PASSWORD), false)
+            .await
+            .unwrap();
+
+        let count = "SELECT count(*) FROM inserted.orders";
+        let rows_before = session.client.query_one(count, &[]).await.unwrap();
+        let insert = "INSERT INTO orders VALUES (1001, 1)";
+        admin.batch_execute(insert).await.unwrap();
+        describe(&session, &reference.source).await.unwrap();
+
+        // a new transaction would see the new row
+        let rows_after = session.client.query_one(count, &[]).await.unwrap();
+        assert_eq!(rows_before.get::<_, i64>(0), 1000);
+        assert_eq!(rows_after.get::<_, i64>(0), 1000);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn describing_a_query_does_not_run_it() {
+        let division_by_zero = "SELECT 1 / id AS id FROM generate_series(0, 0) AS id";
+        describe_query(division_by_zero).await.unwrap();
     }
 
     #[tokio::test]
