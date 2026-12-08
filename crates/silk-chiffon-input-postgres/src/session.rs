@@ -4,7 +4,9 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
 use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
-use tokio_postgres::{Client, Config, Connection, Socket, config::SslMode, tls::MakeTlsConnect};
+use tokio_postgres::{
+    Client, Config, Connection, Socket, config::SslMode, error::SqlState, tls::MakeTlsConnect,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::{
@@ -127,7 +129,7 @@ impl Session {
 
 type TlsStream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
 
-/// Tries each address of the host until one accepts the connection.
+/// Tries each address of the host until a server answers.
 async fn connect(
     reference: &PostgresReference,
     password: Option<&[u8]>,
@@ -175,11 +177,18 @@ async fn connect(
             },
             None => attempt.await.map_err(Into::into),
         };
-        if result.is_ok() {
-            break;
+        // like libpq, do not try another address after a server refused the connection
+        match &result {
+            Err(error) if sql_state(error).is_none() => {}
+            _ => break,
         }
     }
     result
+}
+
+/// Returns the code of an error that the server sent.
+fn sql_state(error: &anyhow::Error) -> Option<&SqlState> {
+    error.downcast_ref::<tokio_postgres::Error>()?.code()
 }
 
 #[cfg(test)]
@@ -191,7 +200,6 @@ mod tests {
         net::{TcpListener, UnixListener},
         time::{sleep, timeout},
     };
-    use tokio_postgres::error::SqlState;
 
     use super::*;
     use crate::test_postgres::{PASSWORD, certificate, reference};
@@ -334,7 +342,9 @@ mod tests {
             b"E\0\0\0USFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\
             Fproc.c\0L359\0RInitProcess\0\0";
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // nothing listens on the other addresses of the host, which would be a different error
+        let mut addresses = lookup_host(("localhost", 0)).await.unwrap();
+        let listener = TcpListener::bind(addresses.next().unwrap()).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -344,7 +354,7 @@ mod tests {
             stream.write_all(REFUSAL).await.unwrap();
         });
 
-        let url = format!("postgres://reader@127.0.0.1:{port}/sales");
+        let url = format!("postgres://reader@localhost:{port}/sales");
         let reference =
             PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
                 .unwrap();
