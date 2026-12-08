@@ -15,6 +15,9 @@
 //!
 //! The wrapper does not change filters and projections on other columns, so
 //! DataFusion still prunes with them.
+//!
+//! The wrapper can go once the `parquet` crate reads all three parts of an INTERVAL:
+//! <https://github.com/apache/arrow-rs/issues/12571>.
 
 use std::{
     fmt,
