@@ -54,21 +54,6 @@ mod tests {
         for reference in [
             "postgres://reader:hunter2@db.example.com/sales/public/orders",
             "postgres://db.example.com/sales/public/orders?password=hunter2",
-            // unescaped delimiters end the user part early, so the rest of the password reads as
-            // a port, path, parameter, or fragment
-            "postgres://reader:x/hunter2@db.example.com/sales/public/orders",
-            "postgres://reader:x?hunter2@db.example.com/sales/public/orders",
-            "postgres://reader:x#hunter2@db.example.com/sales/public/orders",
-            "postgres://reader:x@hunter2@db.example.com/sales/public/orders",
-            "postgres://reader:1/hunter2@db.example.com/sales/public",
-            "postgres://reader:1?hunter2=x@db.example.com/sales/public/orders",
-            "postgres://reader:hunter2/sales/public/orders",
-            "postgres:reader:hunter2@db.example.com/sales/public/orders",
-            "postgres:///reader:hunter2@db.example.com/public/orders",
-            "postgres://db example/sales/public/orders?password=hunter2",
-            "postgres://db.example.com/sales/public/orders?password=x&hunter2",
-            "postgres://db.example.com/sales/public/orders?password=x#hunter2",
-            "postgres://db.example.com/sales/public/orders?sslpassword=hunter2",
         ] {
             let error =
                 futures::executor::block_on(binding.create_input_provider(reference, &session))

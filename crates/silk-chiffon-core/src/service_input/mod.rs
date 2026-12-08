@@ -26,9 +26,7 @@ use clap::{ArgMatches, Args, Command, FromArgMatches};
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
 use futures::future::BoxFuture;
 use thiserror::Error;
-use url::{Url, form_urlencoded};
-
-const REDACTED: &str = "<redacted>";
+use url::Url;
 
 /// Creates one logical input provider from a raw exact reference, the shared session, and typed
 /// command state.
@@ -204,59 +202,30 @@ pub struct ServiceInputProviderError {
     source: anyhow::Error,
 }
 
-/// Replaces a password in the user part or in a `password` parameter.
-///
-/// This edits the text instead of a parsed URL, because a reference that does not parse can still
-/// contain a password, and the rest of the reference must print as it was written.
-///
-/// An unescaped `/`, `?`, `#`, or `@` hides where a password ends, so everything up to the last `@`
-/// is replaced. `host:5432/a@b` has the same shape as `user:password@host`, so it is redacted too.
+/// Returns the reference as written, unless it contains a password or is not a valid URL.
 fn redact_passwords(reference: &str) -> String {
-    let mut redacted = match reference.split_once('?') {
-        Some((before_query, query)) => format!("{before_query}?{}", redact_parameters(query)),
-        None => reference.to_owned(),
-    };
-
-    // a reference with too few or too many slashes can still contain a password
-    let Some((_, after_scheme)) = redacted.split_once(':') else {
-        return redacted;
-    };
-    let authority = after_scheme.trim_start_matches('/');
-    let authority_start = redacted.len() - authority.len();
-    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-    let Some(colon) = authority.find(':') else {
-        return redacted;
-    };
-    let password_start = authority_start + colon + 1;
-    let password_end = match redacted[password_start..].rfind('@') {
-        Some(at) => password_start + at,
-        // the colon belongs to a port, an IPv6 address, or a path after an empty authority
-        None if Url::parse(reference).is_ok_and(|url| url.has_authority()) => return redacted,
-        None => redacted.len(),
-    };
-    redacted.replace_range(password_start..password_end, REDACTED);
-    redacted
-}
-
-fn redact_parameters(query: &str) -> String {
-    let mut redacted = Vec::new();
-    for parameter in query.split('&') {
-        let has_password = form_urlencoded::parse(parameter.as_bytes()).any(|(name, value)| {
-            format!("{name}={value}")
-                .to_ascii_lowercase()
-                .contains("password=")
-        });
-        if has_password {
-            redacted.push(match parameter.split_once('=') {
-                Some((name, _)) => format!("{name}={REDACTED}"),
-                None => REDACTED.to_owned(),
-            });
-            // an unescaped `&` can be part of the password, so nothing after it is safe to print
-            break;
+    const REDACTED: &str = "REDACTED";
+    match Url::parse(reference) {
+        Ok(mut url) => {
+            let in_user_part = url.password().is_some();
+            let in_query = url.query_pairs().any(|(name, _)| name == "password");
+            if !in_user_part && !in_query {
+                return reference.to_owned();
+            }
+            if in_user_part {
+                url.set_password(Some(REDACTED))
+                    .expect("a URL with a password has a host");
+            }
+            if in_query {
+                url.set_query(None);
+            }
+            url.into()
         }
-        redacted.push(parameter.to_owned());
+        Err(_) => {
+            let scheme = reference.split_once(':').map_or("", |(scheme, _)| scheme);
+            format!("{scheme}:{REDACTED}")
+        }
     }
-    redacted.join("&")
 }
 
 fn valid_name(name: &str) -> bool {

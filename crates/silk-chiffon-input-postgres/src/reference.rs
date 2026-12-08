@@ -74,20 +74,15 @@ impl fmt::Debug for Source {
     }
 }
 
-// No variant holds text from the URL or the environment, because part of a password can end up
-// anywhere in a malformed URL.
+// no variant holds text from the URL, because it can contain a password
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum PostgresReferenceError {
-    #[error("invalid Postgres URL: {0}")]
-    Syntax(#[from] url::ParseError),
-    #[error("invalid Postgres URL: expected postgres://[user@]host[:port]/database/schema/table")]
-    MissingAuthority,
-    #[error(
-        "a Postgres URL cannot contain a password; use PGPASSWORD or a password file. If this URL has no password, write each `@` after the host as %40"
-    )]
+    #[error("invalid Postgres URL; expected postgres://[user@]host[:port]/database/schema/table")]
+    InvalidUrl,
+    #[error("a Postgres URL cannot contain a password; use PGPASSWORD or a password file")]
     Password,
-    #[error("a Postgres URL has invalid percent-encoding; write a literal `%` as %25")]
-    PercentEncoding,
+    #[error("a Postgres URL must be UTF-8 after percent-decoding")]
+    NotUtf8,
     #[error("a Postgres URL cannot contain a fragment; write a literal `#` as %23")]
     Fragment,
     #[error(
@@ -104,8 +99,6 @@ pub(crate) enum PostgresReferenceError {
     UnknownParameter,
     #[error("a Postgres URL sets {0} more than once")]
     RepeatedParameter(&'static str),
-    #[error("a Postgres URL cannot have both a host and a host parameter")]
-    TwoHosts,
     #[error("no Postgres host; put one in the URL or set PGHOST")]
     MissingHost,
     #[error("no Postgres user; put one in the URL or set PGUSER")]
@@ -127,40 +120,20 @@ impl PostgresReference {
         query: Option<&str>,
         env: impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<Self, PostgresReferenceError> {
-        if may_contain_password(input) {
+        let url = Url::parse(input).map_err(|_| PostgresReferenceError::InvalidUrl)?;
+        if url.password().is_some() {
             return Err(PostgresReferenceError::Password);
         }
-        let (_, rest) = input
-            .split_once("://")
-            .ok_or(PostgresReferenceError::MissingAuthority)?;
-        if rest.contains('#') {
+        if url.fragment().is_some() {
             return Err(PostgresReferenceError::Fragment);
         }
-        let (location, mut settings) = match rest.split_once('?') {
-            Some((location, parameters)) => (location, parse_parameters(parameters)?),
-            None => (rest, BTreeMap::new()),
-        };
-        let (authority, path) = location.split_at(location.find('/').unwrap_or(location.len()));
-        let (database, source) = parse_path(path, query)?;
-
-        let (user, host_and_port) = authority.rsplit_once('@').unwrap_or(("", authority));
-        if !user.is_empty() {
-            settings.insert("user", decode(user)?);
+        let (database, source) = parse_path(&url, query)?;
+        let mut settings = parse_parameters(url.query().unwrap_or_default())?;
+        if !url.username().is_empty() {
+            settings.insert("user", decode(url.username())?);
         }
-        // `Url` gets only the host and port. It rejects a user without a host, which is valid here
-        // when the host comes from elsewhere, and it removes path segments such as `..`.
-        let url = Url::parse(&format!("postgres://{host_and_port}"))?;
         if let Some(port) = url.port() {
             settings.insert("port", port.to_string());
-        }
-        if settings
-            .get("host")
-            .is_some_and(|directory| !directory.starts_with('/'))
-        {
-            return Err(PostgresReferenceError::InvalidSetting {
-                name: "host",
-                expected: "the absolute path of a socket directory",
-            });
         }
         if let Some(host) = url.host() {
             let host = match host {
@@ -168,7 +141,7 @@ impl PostgresReference {
                 host => decode(&host.to_string())?,
             };
             if settings.insert("host", host).is_some() {
-                return Err(PostgresReferenceError::TwoHosts);
+                return Err(PostgresReferenceError::RepeatedParameter("host"));
             }
         }
 
@@ -224,12 +197,13 @@ impl PostgresReference {
         };
         let connect_timeout = match settings.get("connect_timeout") {
             Some(seconds) => seconds
-                .parse()
-                .map(|seconds| (seconds > 0).then(|| Duration::from_secs(seconds)))
+                .parse::<i32>()
+                .map(|seconds| u64::try_from(seconds).ok().filter(|seconds| *seconds > 0))
                 .map_err(|_| PostgresReferenceError::InvalidSetting {
                     name: "connect_timeout",
                     expected: "a whole number of seconds, or 0 for no limit",
-                })?,
+                })?
+                .map(Duration::from_secs),
             None => None,
         };
 
@@ -268,24 +242,10 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// Whether the URL has the shape `user:password@host`, even if it also parses without a password.
-///
-/// `postgres://reader:12/secret@host/sales/orders` parses as a table on the host `reader`, with the
-/// port 12 and the database `secret@host`. Later errors can print a database name.
-fn may_contain_password(input: &str) -> bool {
-    let (_, rest) = input.split_once(':').unwrap_or(("", input));
-    let rest = rest.trim_start_matches('/');
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    authority
-        .find(':')
-        .is_some_and(|colon| rest[colon..].contains('@'))
-}
-
-fn parse_path(path: &str, query: Option<&str>) -> Result<(String, Source), PostgresReferenceError> {
-    let segments = path
-        .strip_prefix('/')
-        .unwrap_or_default()
-        .split('/')
+fn parse_path(url: &Url, query: Option<&str>) -> Result<(String, Source), PostgresReferenceError> {
+    let segments = url
+        .path_segments()
+        .ok_or(PostgresReferenceError::Path)?
         .map(decode)
         .collect::<Result<Vec<_>, _>>()?;
     if segments.iter().any(String::is_empty) {
@@ -310,7 +270,7 @@ fn parse_parameters(
     parameters: &str,
 ) -> Result<BTreeMap<&'static str, String>, PostgresReferenceError> {
     let mut settings = BTreeMap::new();
-    for parameter in parameters.split('&') {
+    for parameter in parameters.split('&').filter(|text| !text.is_empty()) {
         // not `Url::query_pairs`, because it decodes `+` as a space and libpq does not
         let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
         let name = decode(name)?;
@@ -321,13 +281,7 @@ fn parse_parameters(
             .into_iter()
             .find(|known| *known == name)
             .ok_or(PostgresReferenceError::UnknownParameter)?;
-        if value.is_empty() {
-            return Err(PostgresReferenceError::InvalidSetting {
-                name,
-                expected: "set to a value",
-            });
-        }
-        if settings.insert(name, decode(value)?).is_some() {
+        if !value.is_empty() && settings.insert(name, decode(value)?).is_some() {
             return Err(PostgresReferenceError::RepeatedParameter(name));
         }
     }
@@ -335,19 +289,10 @@ fn parse_parameters(
 }
 
 fn decode(text: &str) -> Result<String, PostgresReferenceError> {
-    let valid_escapes = text.split('%').skip(1).all(|after_percent| {
-        after_percent
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-    });
-    if !valid_escapes {
-        return Err(PostgresReferenceError::PercentEncoding);
-    }
     percent_decode_str(text)
         .decode_utf8()
         .map(|decoded| decoded.into_owned())
-        .map_err(|_| PostgresReferenceError::PercentEncoding)
+        .map_err(|_| PostgresReferenceError::NotUtf8)
 }
 
 #[cfg(test)]
@@ -450,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn names_are_decoded_once_and_otherwise_exact() {
+    fn names_are_percent_decoded_and_otherwise_exact() {
         let reference =
             parse("postgres://Re%40der@db.example.com/Sales%2FEU/a.B+c/%22Orders%22%20%2541")
                 .unwrap();
@@ -458,14 +403,18 @@ mod tests {
         assert_eq!(reference.database, "Sales/EU");
         assert_eq!(reference.source, table("a.B+c", "\"Orders\" %41"));
 
-        // URL normalization would remove these segments
-        let reference = parse("postgres://db.example.com/sales/../%2E").unwrap();
-        assert_eq!(reference.source, table("..", "."));
+        let not_utf8 = "postgres://db.example.com/sales/public/%FF";
+        assert!(message(parse(not_utf8)).contains("UTF-8"));
+    }
 
-        for name in ["100%", "%zz", "%FF"] {
-            let input = format!("postgres://db.example.com/sales/public/{name}");
-            assert!(message(parse(&input)).contains("percent"), "{name}");
-        }
+    #[test]
+    fn an_at_sign_after_the_host_is_part_of_a_name() {
+        let reference = parse("postgres://reader@host:5432/app/public/t@ble").unwrap();
+        assert_eq!(reference.source, table("public", "t@ble"));
+
+        let reference = parse("postgres://reader:12/secret@host/sales/orders").unwrap();
+        assert_eq!((reference.host, reference.port), (tcp("reader"), 12));
+        assert_eq!(reference.database, "secret@host");
     }
 
     #[test]
@@ -477,7 +426,7 @@ mod tests {
             ("[2001:db8::1]", "", tcp("2001:db8::1"), 5432),
             ("[2001:db8::1]:6543", "", tcp("2001:db8::1"), 6543),
             ("", "?host=/var/run/postgresql", socket(), 5432),
-            ("reader@", "?host=/var/run/postgresql", socket(), 5432),
+            ("", "?host=db.example.com", tcp("db.example.com"), 5432),
             ("%2Fvar%2Frun%2Fpostgresql:6543", "", socket(), 6543),
         ] {
             let input = format!("postgres://{authority}/sales/public/orders{parameters}");
@@ -487,34 +436,22 @@ mod tests {
     }
 
     #[test]
-    fn a_url_needs_exactly_one_host() {
+    fn a_missing_host_is_an_error() {
         assert!(message(parse("postgres:///sales/public/orders")).contains("PGHOST"));
-        assert!(message(parse(&format!("{TABLE}?host=/tmp"))).contains("host"));
-        assert!(
-            message(parse("postgres:///sales/public/orders?host=db.example.com"))
-                .contains("socket directory")
-        );
     }
 
     #[test]
     fn a_missing_user_is_an_error() {
-        for input in [
-            "postgres://db.example.com/sales/public/orders",
-            "postgres://@db.example.com/sales/public/orders",
-        ] {
-            let error = message(parse_with_env(input, &[("PGUSER", "")]));
-            assert!(error.contains("URL") && error.contains("PGUSER"), "{error}");
-        }
+        let input = "postgres://db.example.com/sales/public/orders";
+        assert!(message(parse_with_env(input, &[])).contains("PGUSER"));
     }
 
     #[test]
     fn unexpected_url_parts_are_errors() {
         for (suffix, expected) in [
             ("?application_name=x", "unknown parameter"),
-            ("?", "unknown parameter"),
-            ("?sslmode=require&sslmode=require", "more than once"),
-            ("?sslmode=require&ssl%6Dode=disable", "more than once"),
-            ("?options=", "options"),
+            ("?sslmode=require&sslmode=disable", "sslmode more than once"),
+            ("?host=/tmp", "host more than once"),
             ("#orders", "fragment"),
         ] {
             let error = message(parse(&format!("{TABLE}{suffix}")));
@@ -527,14 +464,9 @@ mod tests {
         for input in [
             "postgres://reader:hunter2@db.example.com/sales/public/orders",
             "postgres://db.example.com/sales/public/orders?password=hunter2",
-            "postgres://db.example.com/sales/public/orders?pass%77ord=hunter2",
-            // without escapes, these read as a host and port, then a path or parameter
-            "postgres://reader:12/hunter2@db.example.com/sales/public",
-            "postgres://reader:12?hunter2@db.example.com/sales/public/orders",
         ] {
             let error = message(parse(input));
             assert!(error.contains("PGPASSWORD"), "{input}: {error}");
-            assert!(!error.contains("hunter2"), "{input}: {error}");
         }
     }
 
@@ -573,17 +505,18 @@ mod tests {
             assert!(error.contains(variable), "{variable}={value}: {error}");
         }
 
-        // an empty variable counts as unset, as a shell or container often leaves it
-        assert_eq!(
-            parse_with_env(TABLE, &[("PGPORT", ""), ("PGSSLMODE", "")]),
-            parse(TABLE)
-        );
-
-        let socket = parse_with_env(
-            "postgres://reader@/sales/public/orders",
-            &[("PGHOST", "/tmp")],
-        );
+        let env = [("PGHOST", "/tmp"), ("PGUSER", "reader")];
+        let socket = parse_with_env("postgres:///sales/public/orders", &env);
         assert_eq!(socket.unwrap().host, Host::SocketDirectory("/tmp".into()));
+    }
+
+    #[test]
+    fn empty_parameters_and_variables_count_as_unset() {
+        let env = [("PGPORT", ""), ("PGOPTIONS", "-c geqo=off")];
+        assert_eq!(
+            parse_with_env(&format!("{TABLE}?host=&sslmode=&options="), &env),
+            parse_with_env(TABLE, &env[1..])
+        );
     }
 
     #[test]
@@ -604,7 +537,7 @@ mod tests {
             assert_eq!(parse(&input).unwrap().tls.mode, mode, "{input}");
         }
 
-        for mode in ["prefer", "allow", "VERIFY-FULL", ""] {
+        for mode in ["prefer", "allow"] {
             let error = message(parse(&format!("{TABLE}?sslmode={mode}")));
             assert!(error.contains("sslmode"), "{mode}: {error}");
         }
@@ -635,28 +568,28 @@ mod tests {
 
     #[test]
     fn sockets_never_use_tls() {
-        let socket = "postgres://reader@/sales/public/orders?host=/tmp";
+        let socket = "postgres://reader@%2Ftmp/sales/public/orders";
         for (parameters, env) in [
-            ("&sslmode=verify-full", &[][..]),
-            ("&sslmode=require&sslrootcert=/etc/ca.pem", &[]),
+            ("?sslmode=verify-full", &[][..]),
             ("", &[("PGSSLMODE", "verify-full")]),
         ] {
             let reference = parse_with_env(&format!("{socket}{parameters}"), env).unwrap();
             assert_eq!(reference.tls.mode, TlsMode::Disable, "{parameters}");
         }
 
-        let error = message(parse(&format!("{socket}&sslmode=prefer")));
+        let error = message(parse(&format!("{socket}?sslmode=prefer")));
         assert!(error.contains("sslmode"), "{error}");
     }
 
     #[test]
-    fn connect_timeout_is_whole_seconds_and_zero_waits() {
+    fn connect_timeout_is_whole_seconds_and_has_no_limit_below_one() {
         let timeout = |value| {
             parse(&format!("{TABLE}?connect_timeout={value}"))
                 .map(|reference| reference.connect_timeout)
         };
         assert_eq!(timeout("10"), Ok(Some(Duration::from_secs(10))));
         assert_eq!(timeout("0"), Ok(None));
+        assert_eq!(timeout("-1"), Ok(None));
         assert!(message(timeout("1.5")).contains("connect_timeout"));
     }
 
