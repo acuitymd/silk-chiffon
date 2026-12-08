@@ -19,7 +19,6 @@ use num_format::{Locale, ToFormattedString};
 use object_store::{ObjectMeta, ObjectStoreExt};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::{
-    arrow::parquet_to_arrow_schema,
     basic::{Compression, ConvertedType, LogicalType, TimeUnit},
     column::page::{Page, PageReader},
     errors::{ParquetError, Result as ParquetResult},
@@ -47,6 +46,8 @@ use silk_chiffon_inspection_output::{
     true_or_missing_display, truncate_chars,
 };
 use silk_chiffon_storage::InputObject;
+
+use crate::interval;
 
 fn column_name(value: &impl ToString) -> String {
     value.to_string()
@@ -465,7 +466,7 @@ impl Inspector {
     ) -> Result<Self> {
         let file_metadata = metadata.file_metadata();
 
-        let schema = parquet_to_arrow_schema(
+        let schema = interval::arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
         )?;

@@ -14,6 +14,7 @@ mod args;
 mod detection;
 mod input;
 mod inspection;
+mod interval;
 mod output;
 
 use std::sync::Arc;

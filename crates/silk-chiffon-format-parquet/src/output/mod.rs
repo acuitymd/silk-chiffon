@@ -21,7 +21,7 @@ const DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT: usize = 1024 * 1024 * 1024;
 const PARQUET_CREATED_BY: &str = "silk-chiffon";
 
 use parquet::{
-    arrow::{ArrowSchemaConverter, add_encoded_arrow_schema_to_metadata, parquet_to_arrow_schema},
+    arrow::{ArrowSchemaConverter, add_encoded_arrow_schema_to_metadata},
     basic::Compression as CompressionCodec,
     file::{
         metadata::{KeyValue, SortingColumn},
@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     BloomFilterPolicy, ColumnEncoding, Compression, DictionaryMode, DictionaryPolicy, Encoding,
-    Statistics, WriterVersion,
+    Statistics, WriterVersion, interval,
 };
 use silk_chiffon_core::{
     DataSink, NullPlacement, OpenSinkMode, SinkBinding, SinkBindingConfig, SinkCompletion,
@@ -565,16 +565,17 @@ impl Sink {
         builder: WriterPropertiesBuilder,
         schema: &SchemaRef,
     ) -> Result<WriterPropertiesBuilder> {
-        if output_ordering.is_empty() {
-            return Ok(builder);
-        }
-
         let mut sorting_columns = Vec::new();
 
         for sort_col in output_ordering {
             let column_idx = schema
                 .index_of(sort_col.name())
                 .map_err(|_| anyhow!("Sort column '{}' not found in schema", sort_col.name()))?;
+            // Parquet defines no order for INTERVAL. Intervals that differ by less than a
+            // millisecond can also be equal in the file, with the columns after them out of order.
+            if interval::contains_interval(schema.field(column_idx).data_type()) {
+                break;
+            }
 
             let descending = sort_col.direction() == SortDirection::Descending;
 
@@ -586,7 +587,8 @@ impl Sink {
             });
         }
 
-        Ok(builder.set_sorting_columns(Some(sorting_columns)))
+        let sorting_columns = (!sorting_columns.is_empty()).then_some(sorting_columns);
+        Ok(builder.set_sorting_columns(sorting_columns))
     }
 }
 
@@ -791,7 +793,7 @@ impl SinkBinding for OutputBinding {
         if !self.options.skip_arrow_metadata {
             add_encoded_arrow_schema_to_metadata(&projected_schema, &mut props);
         }
-        let schema = parquet_to_arrow_schema(&parquet_schema, props.key_value_metadata())?;
+        let schema = interval::arrow_schema(&parquet_schema, props.key_value_metadata())?;
         Ok(Arc::new(schema))
     }
 

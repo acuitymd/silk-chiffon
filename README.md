@@ -265,6 +265,19 @@ silk-chiffon transform --from logs.arrow --to logs.parquet \
   --parquet-bloom-column "user_id:fpp=0.001,ndv=1000000"
 ```
 
+Parquet's INTERVAL type stores months, days, and milliseconds as unsigned numbers. An interval column is written with its time truncated to milliseconds. A negative interval is an error, and so is a time longer than about 49.7 days. Cast the column to text to keep the full value:
+
+```bash
+silk-chiffon transform --from events.arrow --to events.parquet \
+  --query "SELECT * REPLACE (CAST(wait AS VARCHAR) AS wait) FROM data"
+```
+
+With `--parquet-arrow-metadata`, which adds the Arrow schema to the file, negative `Interval(YearMonth)` and `Interval(DayTime)` values are written. Only a reader that uses that schema gets them back.
+
+INTERVAL columns are read as `Interval(MonthDayNano)`, unless the file has an Arrow schema that says `Interval(YearMonth)` or `Interval(DayTime)`. The files of one `--from-pattern` must agree on the type. If they do not, pass each file with its own `--from`, which converts them all to `Interval(MonthDayNano)`.
+
+`--parquet-sorted-metadata` records only the sort columns before the first interval column, because Parquet defines no order for intervals.
+
 ### Do it all in one pass
 
 Merge, filter, sort, partition, and encode together:
