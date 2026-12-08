@@ -469,17 +469,6 @@ fn malformed_fields_are_errors() {
 }
 
 #[test]
-fn a_row_with_the_wrong_number_of_fields_is_an_error() {
-    let columns = [("a", Type::TEXT, -1), ("b", Type::TEXT, -1)];
-    for row in [vec![None; 1], vec![None; 3]] {
-        assert!(matches!(
-            builder(&columns, UNLIMITED).append(&row),
-            Err(DecodeError::FieldCount { expected: 2, actual }) if actual == row.len()
-        ));
-    }
-}
-
-#[test]
 fn a_batch_closes_at_the_row_limit() {
     let limits = BatchLimits {
         rows: 2,

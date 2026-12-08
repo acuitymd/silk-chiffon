@@ -6,17 +6,18 @@
 # ///
 """Run the Postgres input tests that need a server.
 
-For each version, this starts a `postgres` container with new TLS certificates, runs the ignored
-tests of silk-chiffon-input-postgres and those in tests/postgres_transform.rs against it, and removes
-the container. It needs Docker and cargo-nextest.
+For each version, this starts a `postgres` container with a server that has new TLS certificates and a
+standby of it, runs the ignored tests of silk-chiffon-input-postgres and those in
+tests/postgres_transform.rs against them, and removes the container. It needs Docker and cargo-nextest.
 
     just test-postgres                         Postgres 14 and 19
     just test-postgres --version 17            one version, or several if the flag is repeated
     just test-postgres --version 19 describe   only the tests with `describe` in their names
 
-The tests find the server through two variables:
+The tests find the servers through these variables:
 
-    SILK_CHIFFON_TEST_POSTGRES_PORT            its port on 127.0.0.1
+    SILK_CHIFFON_TEST_POSTGRES_PORT            the server's port on 127.0.0.1
+    SILK_CHIFFON_TEST_POSTGRES_STANDBY_PORT    the standby's port on 127.0.0.1, which has no TLS
     SILK_CHIFFON_TEST_POSTGRES_CERTIFICATES    a directory with the certificate of the authority that
                                                signed the server's certificate, ca.pem, and of one that
                                                did not, other-ca.pem
@@ -48,6 +49,14 @@ exec docker-entrypoint.sh postgres \
     -c ssl=on -c ssl_cert_file=/certificates/server.pem -c ssl_key_file=/certificates/server.key
 """
 
+# The standby cancels a read one second after it conflicts with a change from the primary. With the
+# feedback, the primary keeps old rows that a read on the standby needs, so only locks can conflict.
+STANDBY = """
+pg_basebackup --pgdata=/tmp/standby --write-recovery-conf --checkpoint=fast
+exec postgres -D /tmp/standby -p 5433 \
+    -c max_standby_streaming_delay=1s -c hot_standby_feedback=on
+"""
+
 
 def docker(*arguments: str) -> str:
     return subprocess.run(
@@ -67,14 +76,15 @@ def write_certificates(server: Path, client: Path) -> None:
 
 
 @contextmanager
-def postgres(version: str, certificates: Path) -> Iterator[str]:
-    """Start a server and yield its port on 127.0.0.1."""
+def postgres(version: str, certificates: Path) -> Iterator[tuple[str, str]]:
+    """Start a server and its standby, and yield their ports on 127.0.0.1."""
     name = f"silk-chiffon-test-postgres-{version}-{os.getpid()}"
     try:
         docker(
             "create",
             *("--name", name),
             *("--publish", "127.0.0.1::5432"),
+            *("--publish", "127.0.0.1::5433"),
             *("--env", "POSTGRES_PASSWORD=postgres"),
             *("--entrypoint", "bash"),
             f"postgres:{version}",
@@ -82,17 +92,23 @@ def postgres(version: str, certificates: Path) -> Iterator[str]:
         )
         docker("cp", str(certificates), f"{name}:/certificates")
         docker("start", name)
-        wait_until_ready(name)
-        yield docker("port", name, "5432/tcp").rpartition(":")[2]
+        wait_until_ready(name, "5432")
+        docker("exec", "--detach", "--user", "postgres", name, "bash", "-c", STANDBY)
+        wait_until_ready(name, "5433")
+        primary, standby = (
+            docker("port", name, f"{port}/tcp").rpartition(":")[2] for port in (5432, 5433)
+        )
+        yield primary, standby
     finally:
         subprocess.run(
             ["docker", "rm", "--force", "--volumes", name], stdout=subprocess.DEVNULL
         )
 
 
-def wait_until_ready(container: str) -> None:
+def wait_until_ready(container: str, port: str) -> None:
     # the server that initializes the database listens only on a socket, so ask over TCP
-    ready = ["docker", "exec", container, "pg_isready", "--quiet", "--host", "127.0.0.1"]
+    address = ["--host", "127.0.0.1", "--port", port]
+    ready = ["docker", "exec", container, "pg_isready", "--quiet", *address]
     deadline = time.monotonic() + START_TIMEOUT_SECONDS
     while subprocess.run(ready, stderr=subprocess.DEVNULL).returncode != 0:
         if time.monotonic() > deadline:
@@ -107,8 +123,10 @@ def run_tests(version: str, filters: list[str]) -> bool:
         server.mkdir()
         client.mkdir()
         write_certificates(server, client)
-        with postgres(version, server) as port:
-            print(f"Postgres {version} is on port {port}", flush=True)
+        with postgres(version, server) as (port, standby_port):
+            print(
+                f"Postgres {version} is on port {port}, and its standby on {standby_port}", flush=True
+            )
             tests = subprocess.run(
                 [
                     *("cargo", "nextest", "run", "--locked", "--no-fail-fast"),
@@ -121,6 +139,7 @@ def run_tests(version: str, filters: list[str]) -> bool:
                 env={
                     **os.environ,
                     "SILK_CHIFFON_TEST_POSTGRES_PORT": port,
+                    "SILK_CHIFFON_TEST_POSTGRES_STANDBY_PORT": standby_port,
                     "SILK_CHIFFON_TEST_POSTGRES_CERTIFICATES": str(client),
                 },
             )

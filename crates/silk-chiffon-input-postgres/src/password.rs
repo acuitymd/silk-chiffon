@@ -1,20 +1,10 @@
 //! The password lookup, which follows libpq.
 
-use std::{
-    ffi::OsString,
-    fs::File,
-    io::Read,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsString, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
 
-use thiserror::Error;
+use anyhow::{Result, bail};
 
 use crate::reference::{Host, PostgresReference};
-
-#[derive(Debug, Error)]
-#[error("ignoring the password file {0:?}, because others can access it; run chmod 600 on it")]
-struct UnsafePasswordFile(PathBuf);
 
 /// Returns the password from `PGPASSWORD`, or from the file that `PGPASSFILE` names, or from
 /// `~/.pgpass`.
@@ -41,8 +31,9 @@ pub(crate) fn find_password(
     }
 }
 
-/// Returns `None` for a file that does not exist or cannot be read.
-fn read_password_file(path: &Path) -> Result<Option<Vec<u8>>, UnsafePasswordFile> {
+/// Returns `None` for a file that does not exist or cannot be read, and an error for one that others can
+/// access.
+fn read_password_file(path: &Path) -> Result<Option<Vec<u8>>> {
     let Ok(mut file) = File::open(path) else {
         return Ok(None);
     };
@@ -50,7 +41,9 @@ fn read_password_file(path: &Path) -> Result<Option<Vec<u8>>, UnsafePasswordFile
         return Ok(None);
     };
     if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(UnsafePasswordFile(path.to_owned()));
+        bail!(
+            "ignoring the password file {path:?}, because others can access it; run chmod 600 on it"
+        );
     }
     let mut contents = Vec::new();
     Ok(file.read_to_end(&mut contents).is_ok().then_some(contents))

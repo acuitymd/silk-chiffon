@@ -1,4 +1,4 @@
-//! The server that `scripts/test_postgres.py` starts for the ignored tests.
+//! The servers that `scripts/test_postgres.py` starts for the ignored tests.
 
 use std::env::{self, VarError};
 
@@ -28,9 +28,18 @@ pub(crate) fn reference(
 
 /// Connects to a database as a superuser.
 pub(crate) async fn connect(database: &str) -> Client {
+    connect_to(port(), database).await
+}
+
+/// Connects to the `postgres` database of the standby as a superuser.
+pub(crate) async fn connect_to_standby() -> Client {
+    connect_to(standby_port(), "postgres").await
+}
+
+async fn connect_to(port: u16, database: &str) -> Client {
     let (client, connection) = Config::new()
         .host("127.0.0.1")
-        .port(port())
+        .port(port)
         .user("postgres")
         .password(PASSWORD)
         .dbname(database)
@@ -62,6 +71,13 @@ pub(crate) fn certificate(name: &str) -> String {
 
 fn port() -> u16 {
     variable("SILK_CHIFFON_TEST_POSTGRES_PORT").parse().unwrap()
+}
+
+/// Returns the port of a standby, which follows the server and cannot be written.
+pub(crate) fn standby_port() -> u16 {
+    variable("SILK_CHIFFON_TEST_POSTGRES_STANDBY_PORT")
+        .parse()
+        .unwrap()
 }
 
 fn variable(name: &str) -> String {

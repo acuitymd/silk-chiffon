@@ -120,7 +120,7 @@ The URL of a table ends in `/database/schema/table`. The table can also be a vie
 
 The password comes from `PGPASSWORD` or `~/.pgpass`. The connection uses TLS and checks the server's certificate, except on `localhost` and other loopback addresses. [Connection settings](#connection-settings) has the rest, including what to do for a server with a private certificate authority.
 
-The tests run on Postgres 14 and 19. Reading from a standby or through a connection pooler such as PgBouncer is untested.
+The tests run on Postgres 14 and 19, and also read from a standby of each. Reading through a connection pooler such as PgBouncer is untested.
 
 #### Connection settings
 
@@ -346,7 +346,7 @@ silk-chiffon transform \
   --to orders.parquet
 ```
 
-Ctrl-C stops the command, but Postgres can continue to run a `--postgres-query` until it has rows to send.
+If the command fails or you stop it, for example with Ctrl-C, its queries can still be running. Postgres 14 and later cancel them after about a second, unless the server, the role, or `options` sets `client_connection_check_interval` to another value. Servers that are older or run on Windows can continue to run a `--postgres-query` until it has rows to send.
 
 ### Seeded live cloud soak
 

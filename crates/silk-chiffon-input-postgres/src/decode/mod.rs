@@ -20,8 +20,6 @@ type FieldError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub(crate) enum DecodeError {
-    #[error("Postgres sent a row with {actual} fields instead of {expected}")]
-    FieldCount { expected: usize, actual: usize },
     // not named `source`, because thiserror would add it to the error chain and print it twice
     #[error("cannot decode column {column:?}: {reason}")]
     Field { column: String, reason: FieldError },
@@ -62,7 +60,7 @@ impl BatchBuilder {
         }
     }
 
-    /// Appends a row, where `None` is a null.
+    /// Appends a row with a field for each column, where `None` is a null.
     ///
     /// If the row would take the batch past a limit, the earlier rows are returned as a batch and
     /// the row starts the next one. A row that is larger than the limit gets its own batch.
@@ -70,12 +68,6 @@ impl BatchBuilder {
         &mut self,
         row: &[Option<&[u8]>],
     ) -> Result<Option<RecordBatch>, DecodeError> {
-        if row.len() != self.columns.len() {
-            return Err(DecodeError::FieldCount {
-                expected: self.columns.len(),
-                actual: row.len(),
-            });
-        }
         let row_bytes = row.iter().flatten().map(|field| field.len()).sum::<usize>();
         let full =
             self.rows >= self.limits.rows || self.allocated_bytes() + row_bytes > self.limits.bytes;

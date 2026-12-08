@@ -1,6 +1,6 @@
 //! Reads from the server that `just test-postgres` starts.
 
-use std::{env, fs, os::unix::fs::PermissionsExt};
+use std::{env, fs, os::unix::fs::PermissionsExt, process, time::Duration};
 
 use arrow::{
     array::{AsArray, RecordBatch},
@@ -12,6 +12,7 @@ use assert_cmd::{Command, cargo};
 use predicates::prelude::*;
 use silk_chiffon_test_support::TestFile;
 use tempfile::TempDir;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::{Client, Config, NoTls};
 
 fn port() -> u16 {
@@ -357,4 +358,86 @@ async fn one_query_reads_every_database() {
         "id",
     ]);
     assert_eq!(ids(&batches), [1, 2]);
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn a_query_stops_when_the_command_is_killed() {
+    let admin = connect("postgres").await;
+    let wait_until_active = async |expected: bool| {
+        let sql = "
+            SELECT EXISTS (
+                SELECT FROM pg_stat_activity
+                WHERE application_name = 'killed' AND state = 'active' AND wait_event = 'PgSleep'
+            )
+        ";
+        let poll = async {
+            while admin.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) != expected {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(30), poll)
+            .await
+            .unwrap_or_else(|_| panic!("after 30 seconds, active is still {}", !expected));
+    };
+
+    let directory = TempDir::new().unwrap();
+    let mut command = process::Command::new(cargo::cargo_bin!("silk-chiffon"))
+        .env_clear()
+        .env("PGPASSWORD", "postgres")
+        .args(["transform", "--from"])
+        .arg(url("postgres?options=-c%20application_name%3Dkilled"))
+        .args(["--postgres-query", "SELECT 1 AS id FROM pg_sleep(300)"])
+        .arg("--to")
+        .arg(directory.path().join("output.arrow"))
+        .spawn()
+        .unwrap();
+    wait_until_active(true).await;
+    command.kill().unwrap();
+    command.wait().unwrap();
+    wait_until_active(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn the_command_does_not_print_the_password_or_the_query() {
+    let admin = connect("postgres").await;
+    let sql = "CREATE ROLE private_reader LOGIN PASSWORD 'hunter2'";
+    admin.batch_execute(sql).await.unwrap();
+
+    let directory = TempDir::new().unwrap();
+    let url = format!("postgres://private_reader@127.0.0.1:{}/postgres", port());
+    for (query, expected) in [
+        ("SELECT 1 AS id", "PostgresReadExec"),
+        ("SELECT point(1, 2) AS place", "unsupported type point"),
+        ("SELECT 1 AS id, 2 AS id", "more than one column"),
+        ("SELECT numeric 'NaN' AS price", "NaN does not fit"),
+        ("SELECT 1 AS id FROM missing", "does not exist"),
+        (
+            "SELECT 1 / (id - 2) AS id FROM generate_series(1, 3) AS id",
+            "division by zero",
+        ),
+    ] {
+        let output = silk_chiffon()
+            .env("PGPASSWORD", "hunter2")
+            .args([
+                "transform",
+                "--from",
+                &url,
+                "--explain-analyze",
+                "--overwrite",
+            ])
+            .args(["--postgres-query", &format!("{query} -- hunter2")])
+            .arg("--to")
+            .arg(directory.path().join("output.arrow"))
+            .output()
+            .unwrap();
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(printed.contains(expected), "{query}: {printed}");
+        assert!(!printed.contains("hunter2"), "{query}: {printed}");
+    }
 }

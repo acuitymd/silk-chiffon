@@ -1,14 +1,9 @@
 //! Connections to Postgres.
 
-use std::{
-    future::pending,
-    sync::{Mutex, PoisonError},
-    thread,
-    time::Duration,
-};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
-use tokio::{net::lookup_host, runtime, task::JoinHandle, time::timeout};
+use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
 use tokio_postgres::{Client, Config, Connection, Socket, config::SslMode, tls::MakeTlsConnect};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -17,11 +12,22 @@ use crate::{
     tls,
 };
 
-const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Makes the server check every second whether the client is still connected while it runs a statement.
+/// Otherwise it notices only when it sends rows, so the query of a command that was killed could run
+/// to its end.
+///
+/// This does nothing before Postgres 14, which added the setting, or if the administrator, the role, or
+/// `options` already set a value.
+const CHECK_CLIENT_SQL: &str = "
+    SELECT set_config(name, '1s', false)
+    FROM pg_catalog.pg_settings
+    WHERE name = 'client_connection_check_interval' AND source = 'default'
+";
 
 /// A connection with an open read-only transaction.
 ///
-/// Dropping a session closes its connection, but does not cancel a statement that is running.
+/// If a session is dropped while a statement runs, its connection stays open until the statement ends. Call
+/// `cancel` to stop the statement.
 pub(crate) struct Session {
     pub(crate) client: Client,
     /// Returns the reason when the server or the network closes the connection. `None` after `run`
@@ -54,6 +60,10 @@ impl Session {
             tls,
             enable_row_security,
         };
+        // Some platforms reject the setting, and a read works without it. This runs before the
+        // transaction, because an error would abort that, and because `SET TRANSACTION SNAPSHOT` has to
+        // be its first statement.
+        let _ = session.client.batch_execute(CHECK_CLIENT_SQL).await;
         session.begin().await?;
         Ok(session)
     }
@@ -91,22 +101,13 @@ impl Session {
     }
 
     /// Asks the server to cancel the statement that this session runs, without waiting for it.
+    ///
+    /// The command can exit before the request is sent. `CHECK_CLIENT_SQL` makes the server stop the
+    /// statement then.
     pub(crate) fn cancel(&self) {
         let token = self.client.cancel_token();
         let tls = self.tls.clone();
-        let request = thread::spawn(move || {
-            let request = async { timeout(CANCEL_TIMEOUT, token.cancel_query(tls)).await };
-            let runtime = runtime::Builder::new_current_thread().enable_all().build();
-            // nothing can be done about a request that fails
-            let _ = runtime.map(|runtime| runtime.block_on(request));
-        });
-        // A failed command exits soon after this, which would stop the request. Its runtime first drops
-        // this task, and that waits for the request.
-        let request = JoinOnDrop(Some(request));
-        tokio::spawn(async move {
-            let _request = request;
-            pending::<()>().await;
-        });
+        tokio::spawn(async move { token.cancel_query(tls).await });
     }
 
     async fn begin(&self) -> Result<()> {
@@ -121,16 +122,6 @@ impl Session {
             ))
             .await
             .context("cannot begin a Postgres transaction")
-    }
-}
-
-struct JoinOnDrop(Option<thread::JoinHandle<()>>);
-
-impl Drop for JoinOnDrop {
-    fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -193,7 +184,7 @@ async fn connect(
 
 #[cfg(test)]
 mod tests {
-    use std::env::VarError;
+    use std::{env::VarError, time::Duration};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -337,6 +328,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_without_a_free_connection_is_an_error_with_its_reason() {
+        // captured from Postgres 14
+        const REFUSAL: &[u8] =
+            b"E\0\0\0USFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\
+            Fproc.c\0L359\0RInitProcess\0\0";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let length = stream.read_u32().await.unwrap();
+            let mut startup = vec![0; length as usize - 4];
+            stream.read_exact(&mut startup).await.unwrap();
+            stream.write_all(REFUSAL).await.unwrap();
+        });
+
+        let url = format!("postgres://reader@127.0.0.1:{port}/sales");
+        let reference =
+            PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+                .unwrap();
+        let error = Session::open(&reference, None, false).await.err().unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains("too many clients already"), "{error}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn errors_do_not_contain_a_wrong_password() {
         let reference = reference("postgres", "localhost", "", Some("SELECT 1"));
@@ -370,6 +388,21 @@ mod tests {
         let error = session.client.batch_execute(sql).await.unwrap_err();
         let message = error.as_db_error().unwrap().message();
         assert!(message.contains("read-only transaction"), "{message}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn the_url_can_change_how_often_the_server_checks_the_client() {
+        for (parameters, expected) in [
+            ("", "1s"),
+            ("?options=-c%20client_connection_check_interval%3D0", "0"),
+            ("?options=-c%20client_connection_check_interval%3D7s", "7s"),
+        ] {
+            let session = open("127.0.0.1", parameters).await.unwrap();
+            let sql = "SHOW client_connection_check_interval";
+            let row = session.client.query_one(sql, &[]).await.unwrap();
+            assert_eq!(row.get::<_, &str>(0), expected, "{parameters}");
+        }
     }
 
     #[tokio::test]

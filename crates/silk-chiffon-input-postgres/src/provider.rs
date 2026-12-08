@@ -38,7 +38,7 @@ pub(crate) struct PostgresTable {
     password: Option<Vec<u8>>,
     enable_row_security: bool,
     max_connections: NonZeroUsize,
-    source: Arc<DescribedSource>,
+    source: DescribedSource,
     /// Its transaction stays open until this is dropped, which keeps its snapshot and locks for every
     /// scan.
     first_session: Arc<Session>,
@@ -60,7 +60,7 @@ impl PostgresTable {
             password,
             enable_row_security,
             max_connections,
-            source: Arc::new(source),
+            source,
             first_session: Arc::new(session),
             first_session_has_a_scan: AtomicBool::new(false),
         })
@@ -277,7 +277,6 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        runtime::Runtime,
         task::JoinHandle,
         time::{sleep, timeout},
     };
@@ -286,13 +285,22 @@ mod tests {
     use super::*;
     use crate::{
         execution::BATCH_BYTES,
-        test_postgres::{PASSWORD, connect, create_schema, reference},
+        test_postgres::{
+            PASSWORD, connect, connect_to_standby, create_schema, reference, standby_port,
+        },
     };
 
     const MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
     async fn open(suffix: &str, query: Option<&str>) -> Result<PostgresTable> {
-        let reference = reference("postgres", "127.0.0.1", suffix, query);
+        open_as("postgres", suffix, query).await
+    }
+
+    async fn open_as(user: &str, suffix: &str, query: Option<&str>) -> Result<PostgresTable> {
+        open_reference(reference(user, "127.0.0.1", suffix, query)).await
+    }
+
+    async fn open_reference(reference: PostgresReference) -> Result<PostgresTable> {
         let password = Some(PASSWORD.to_vec());
         PostgresTable::open(reference, password, false, MAX_CONNECTIONS).await
     }
@@ -334,17 +342,22 @@ mod tests {
                 sleep(Duration::from_millis(10)).await;
             }
         };
-        timeout(Duration::from_secs(5), poll)
+        timeout(Duration::from_secs(30), poll)
             .await
-            .unwrap_or_else(|_| panic!("still false after 5 seconds: {condition}"));
+            .unwrap_or_else(|_| panic!("still false after 30 seconds: {condition}"));
     }
 
-    /// Truncates the `orders` of `schema` in another session, which has to wait for the one that
+    /// Runs `change` on the `orders` of `schema` in another session, which has to wait for the one that
     /// described the table.
-    async fn truncate_that_waits(admin: &Client, schema: &str) -> JoinHandle<()> {
+    async fn change_that_waits(
+        admin: &Client,
+        schema: &str,
+        change: &'static str,
+    ) -> JoinHandle<()> {
         let other = create_schema(&format!("{schema}_other")).await;
-        let truncate = format!("TRUNCATE {schema}.orders");
-        let truncate = tokio::spawn(async move { other.batch_execute(&truncate).await.unwrap() });
+        let search_path = format!("SET search_path = {schema}");
+        other.batch_execute(&search_path).await.unwrap();
+        let change = tokio::spawn(async move { other.batch_execute(change).await.unwrap() });
         let waits = format!(
             "EXISTS (
                 SELECT FROM pg_locks
@@ -352,7 +365,7 @@ mod tests {
             )"
         );
         wait_until(admin, &waits).await;
-        truncate
+        change
     }
 
     #[tokio::test]
@@ -458,6 +471,59 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_field_can_be_as_large_as_a_batch() {
+        let sizes = [BATCH_BYTES - 1, BATCH_BYTES, 1, BATCH_BYTES + 1, 1];
+        let rows = sizes.map(|size| format!("({size})")).join(", ");
+        let query = format!("SELECT repeat('x', size) AS note FROM (VALUES {rows}) AS t (size)");
+        let table = open("", Some(&query)).await.unwrap();
+        let batches = read(table, "SELECT * FROM data").await.unwrap();
+        let actual = batches
+            .iter()
+            .flat_map(|batch| batch["note"].as_string::<i32>().iter())
+            .map(|note| note.unwrap().len())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, sizes);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_table_can_have_1600_columns_or_none() {
+        let admin = create_schema("column_counts").await;
+        let names = (1..=1600).map(|n| format!("c{n} int")).collect::<Vec<_>>();
+        let values = (1..=1600).map(|n| format!("id * {n}")).collect::<Vec<_>>();
+        let sql = format!(
+            "CREATE TABLE wide ({});
+            INSERT INTO wide SELECT {} FROM generate_series(1, 3) AS id;
+            CREATE TABLE no_columns ();
+            INSERT INTO no_columns SELECT FROM generate_series(1, 3);",
+            names.join(", "),
+            values.join(", "),
+        );
+        admin.batch_execute(&sql).await.unwrap();
+
+        let table = open("/column_counts/wide", None).await.unwrap();
+        let batches = read(table, "SELECT * FROM data").await.unwrap();
+        let [batch] = batches.as_slice() else {
+            panic!("expected one batch, got {}", batches.len());
+        };
+        assert_eq!(batch.num_columns(), 1600);
+        for (column, n) in batch.columns().iter().zip(1..) {
+            assert_eq!(
+                column.as_primitive::<Int32Type>().values(),
+                &[n, 2 * n, 3 * n]
+            );
+        }
+
+        let query = Some("SELECT FROM column_counts.no_columns");
+        for (suffix, query) in [("/column_counts/no_columns", None), ("", query)] {
+            let table = open(suffix, query).await.unwrap();
+            let batches = read(table, "SELECT * FROM data").await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
     async fn every_scan_of_a_source_reads_the_same_snapshot() {
         let admin = create_schema("same_snapshot").await;
         let sql = "CREATE TABLE orders AS SELECT id FROM generate_series(1, 3) AS id";
@@ -489,7 +555,7 @@ mod tests {
         admin.batch_execute(sql).await.unwrap();
         let table = open("/waiting_change/orders", None).await.unwrap();
 
-        let truncate = truncate_that_waits(&admin, "waiting_change").await;
+        let truncate = change_that_waits(&admin, "waiting_change", "TRUNCATE orders").await;
 
         let sql = "SELECT a.id FROM data AS a JOIN data AS b ON a.id = b.id";
         let read = timeout(Duration::from_secs(30), read(table, sql));
@@ -619,6 +685,88 @@ mod tests {
         assert_all_orders(&collect(plan, &context).await);
     }
 
+    /// Opens the `orders` of `schema` on the standby.
+    async fn open_on_standby(schema: &str) -> PostgresTable {
+        let path = format!("/{schema}/orders");
+        let mut reference = reference("postgres", "127.0.0.1", &path, None);
+        reference.port = standby_port();
+        open_reference(reference).await.unwrap()
+    }
+
+    /// Runs `sql` on the server, and waits until the standby has its changes too.
+    async fn change_standby(admin: &Client, standby: &Client, sql: &str) {
+        admin.batch_execute(sql).await.unwrap();
+        let position = "SELECT pg_current_wal_lsn()::text";
+        let position = admin.query_one(position, &[]).await.unwrap();
+        let position = position.get::<_, &str>(0);
+        wait_until(
+            standby,
+            &format!("pg_last_wal_replay_lsn() >= '{position}'"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn every_connection_to_a_standby_reads_the_rows_of_the_same_snapshot() {
+        let admin = create_schema("standby_snapshot").await;
+        let standby = connect_to_standby().await;
+        change_standby(&admin, &standby, THREE_TASKS).await;
+
+        let table = open_on_standby("standby_snapshot").await;
+        let changes = "
+            INSERT INTO orders SELECT id, 'new' FROM generate_series(2501, 5000) AS id;
+            DELETE FROM orders WHERE id % 3 = 1;
+        ";
+        change_standby(&admin, &standby, changes).await;
+        let (plan, context) = plan_all(table, partitions(8)).await;
+        assert_eq!(plan.output_partitioning().partition_count(), 3);
+        assert_all_orders(&collect(plan, &context).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_table_that_is_filled_again_has_its_new_rows_on_a_standby() {
+        let admin = create_schema("standby_truncate").await;
+        let standby = connect_to_standby().await;
+        let sql = "CREATE TABLE orders AS SELECT generate_series(1, 10)::bigint AS id";
+        change_standby(&admin, &standby, sql).await;
+
+        let sql = "BEGIN; TRUNCATE orders; INSERT INTO orders VALUES (7)";
+        admin.batch_execute(sql).await.unwrap();
+        let has_lock = |granted| {
+            format!(
+                "EXISTS (
+                    SELECT FROM pg_locks
+                    WHERE relation = 'standby_truncate.orders'::regclass AND granted = {granted}
+                )"
+            )
+        };
+        wait_until(&standby, &has_lock(true)).await;
+        let commit_when_the_read_waits = async {
+            wait_until(&standby, &has_lock(false)).await;
+            admin.batch_execute("COMMIT").await.unwrap();
+        };
+        let table = open_on_standby("standby_truncate");
+        let (table, ()) = tokio::join!(table, commit_when_the_read_waits);
+        let batches = read(table, "SELECT * FROM data").await.unwrap();
+        assert_eq!(numbers(&batches), [7]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_read_that_a_standby_cancels_is_an_error() {
+        let admin = create_schema("standby_conflict").await;
+        let standby = connect_to_standby().await;
+        change_standby(&admin, &standby, THREE_TASKS).await;
+
+        let table = open_on_standby("standby_conflict").await;
+        // the standby waits for the lock of the read, and then cancels it
+        change_standby(&admin, &standby, "TRUNCATE orders").await;
+        let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+        assert!(error.contains("conflict with recovery"), "{error}");
+    }
+
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_table_uses_as_many_connections_as_it_needs_and_may_use() {
@@ -720,7 +868,7 @@ mod tests {
         admin.batch_execute(THREE_TASKS).await.unwrap();
         let table = open("/split_change/orders", None).await.unwrap();
         assert_eq!(tasks(&table).count(), 3);
-        let truncate = truncate_that_waits(&admin, "split_change").await;
+        let truncate = change_that_waits(&admin, "split_change", "TRUNCATE orders").await;
 
         let read = timeout(Duration::from_secs(30), read(table, "SELECT * FROM data"));
         let batches = read.await.expect("the read does not end").unwrap();
@@ -729,6 +877,33 @@ mod tests {
             .await
             .expect("the finished read still has its lock")
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_change_to_the_table_waits_until_the_read_ends() {
+        for (schema, change) in [
+            ("late_alter", "ALTER TABLE orders DROP COLUMN note"),
+            ("late_truncate", "TRUNCATE orders"),
+            ("late_vacuum", "VACUUM FULL orders"),
+        ] {
+            let admin = create_schema(schema).await;
+            admin.batch_execute(THREE_TASKS).await.unwrap();
+            let table = open(&format!("/{schema}/orders"), None).await.unwrap();
+            // the third task starts while the change waits
+            let (plan, context) = plan_all(table, partitions(2).with_batch_size(100)).await;
+            assert_eq!(plan.output_partitioning().partition_count(), 2);
+            let mut stream = execute_stream(plan, context.task_ctx()).unwrap();
+            let mut batches = vec![stream.next().await.unwrap().unwrap()];
+            let change = change_that_waits(&admin, schema, change).await;
+            batches.extend(stream.try_collect::<Vec<_>>().await.unwrap());
+            assert_all_orders(&batches);
+            drop(context);
+            timeout(Duration::from_secs(30), change)
+                .await
+                .unwrap_or_else(|_| panic!("{schema}: the finished read still has its lock"))
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -758,12 +933,8 @@ mod tests {
         ";
         admin.batch_execute(sql).await.unwrap();
 
-        let user = "column_grants_reader";
-        let reference = reference(user, "127.0.0.1", "/column_grants/orders", None);
-        let password = Some(PASSWORD.to_vec());
-        let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
-            .await
-            .unwrap();
+        let table = open_as("column_grants_reader", "/column_grants/orders", None);
+        let table = table.await.unwrap();
         assert_all_orders(&read(table, "SELECT * FROM data").await.unwrap());
     }
 
@@ -772,8 +943,8 @@ mod tests {
     async fn an_error_on_one_connection_cancels_the_others() {
         let admin = create_schema("one_error").await;
         admin.batch_execute(THREE_TASKS).await.unwrap();
-        // The second task waits for the lock and then divides by zero. The others sleep, and a server
-        // that sleeps does not notice that a connection closed.
+        // The second task waits for the lock and then divides by zero. The others sleep until they are
+        // canceled.
         let sql = "
             CREATE POLICY slow ON orders USING (
                 CASE
@@ -1071,13 +1242,8 @@ mod tests {
         ";
         admin.batch_execute(sql).await.unwrap();
         let read_as_reader = async |sql| {
-            let user = "some_grants_reader";
-            let reference = reference(user, "127.0.0.1", "/some_grants/orders", None);
-            let password = Some(PASSWORD.to_vec());
-            let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
-                .await
-                .unwrap();
-            read(table, sql).await
+            let table = open_as("some_grants_reader", "/some_grants/orders", None).await;
+            read(table.unwrap(), sql).await
         };
 
         for (sql, expected) in [
@@ -1249,10 +1415,7 @@ mod tests {
 
         let mut reference = reference("postgres", "127.0.0.1", "/public/orders", None);
         reference.database = "latin1".to_owned();
-        let password = Some(PASSWORD.to_vec());
-        let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
-            .await
-            .unwrap();
+        let table = open_reference(reference).await.unwrap();
         // LATIN1 has no euro sign
         let sql = "SELECT id FROM data WHERE price <> '\u{20ac}5'";
         assert_eq!(sorted_ids(&read(table, sql).await.unwrap()), [1]);
@@ -1298,23 +1461,18 @@ mod tests {
         )
     }
 
-    /// Starts a query that sleeps, and drops its stream while the server is still busy with the first
-    /// row.
-    async fn drop_while_sleeping(admin: &Client, application: &str) {
-        let is_active = is_active(application);
-        let mut batches = start_reading(application, "SELECT 1 AS id FROM pg_sleep(60)").await;
-        tokio::select! {
-            _ = batches.next() => panic!("the query did not sleep"),
-            () = wait_until(admin, &is_active) => {}
-        }
-    }
-
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn dropping_a_stream_cancels_its_query() {
         let admin = create_schema("cancellation").await;
-        drop_while_sleeping(&admin, "slow").await;
-        wait_until(&admin, &format!("NOT {}", is_active("slow"))).await;
+        let is_sleeping = is_active("slow");
+        let mut batches = start_reading("slow", "SELECT 1 AS id FROM pg_sleep(60)").await;
+        tokio::select! {
+            _ = batches.next() => panic!("the query did not sleep"),
+            () = wait_until(&admin, &is_sleeping) => {}
+        }
+        drop(batches);
+        wait_until(&admin, &format!("NOT {is_sleeping}")).await;
 
         // the server waits until more rows are read
         let endless = "SELECT generate_series(1, 1000000000000) AS id";
@@ -1325,38 +1483,87 @@ mod tests {
         wait_until(&admin, &format!("NOT {}", is_active("endless"))).await;
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
-    fn a_query_is_canceled_when_the_command_exits_right_away() {
-        let command = Runtime::new().unwrap();
-        command.block_on(async {
-            let admin = create_schema("early_exit").await;
-            drop_while_sleeping(&admin, "early_exit").await;
-        });
-        drop(command);
+    async fn the_settings_of_a_role_do_not_change_the_result() {
+        let admin = create_schema("role_settings").await;
+        // the search path finds the tables named like catalogs first, and the role cannot read them
+        let sql = r"
+            CREATE TABLE pg_class ();
+            CREATE TABLE pg_attribute ();
+            CREATE TABLE pg_locks ();
+            CREATE TABLE samples (
+                id int, label text, day date, updated timestamptz, wait interval, ratio float8
+            );
+            INSERT INTO samples VALUES
+                (1, '€\5', '2024-03-04', '2024-03-04 22:00+00', '-1 day 02:03:04', 0.1),
+                (2, 'other', '2024-04-03', '2024-03-05 22:00+00', '1 year', 1e-300);
+            CREATE ROLE role_settings_reader LOGIN PASSWORD 'postgres';
+            GRANT USAGE ON SCHEMA role_settings TO role_settings_reader;
+            GRANT SELECT ON samples TO role_settings_reader;
+            ALTER ROLE role_settings_reader SET search_path = role_settings, pg_catalog;
+            ALTER ROLE role_settings_reader SET client_encoding = 'LATIN1';
+            ALTER ROLE role_settings_reader SET DateStyle = 'German, DMY';
+            ALTER ROLE role_settings_reader SET IntervalStyle = 'sql_standard';
+            ALTER ROLE role_settings_reader SET TimeZone = 'Asia/Kolkata';
+            ALTER ROLE role_settings_reader SET extra_float_digits = -15;
+        ";
+        admin.batch_execute(sql).await.unwrap();
 
-        Runtime::new().unwrap().block_on(async {
-            let admin = create_schema("early_exit_check").await;
-            wait_until(&admin, &format!("NOT {}", is_active("early_exit"))).await;
-        });
+        let query = Some("SELECT * FROM role_settings.samples");
+        let filter = r"
+            WHERE label = '€\5'
+                AND day = DATE '2024-03-04'
+                AND updated < TIMESTAMPTZ '2024-03-05 00:00:00+00'
+        ";
+        for (suffix, query) in [("/role_settings/samples", None), ("", query)] {
+            for (filter, rows) in [("", 2), (filter, 1)] {
+                let mut results = Vec::new();
+                for user in ["postgres", "role_settings_reader"] {
+                    let table = open_as(user, suffix, query).await.unwrap();
+                    let sql = format!("SELECT * FROM data {filter} ORDER BY id");
+                    results.push(read(table, &sql).await.unwrap());
+                }
+                assert_eq!(results[0], results[1]);
+                assert_eq!(results[0][0].num_rows(), rows, "{filter}");
+            }
+        }
     }
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
-    async fn an_error_has_the_reason_why_the_server_closed_the_connection() {
-        let options = "?options=-c%20idle_in_transaction_session_timeout%3D100";
-        let table = open(options, Some("SELECT 1 AS id")).await.unwrap();
-        sleep(Duration::from_millis(500)).await;
+    async fn the_timeouts_of_a_role_stop_a_read_unless_the_url_changes_them() {
+        let admin = create_schema("timeouts").await;
+        let sql = "
+            CREATE ROLE timeouts_reader LOGIN PASSWORD 'postgres';
+            ALTER ROLE timeouts_reader SET statement_timeout = '2s';
+            ALTER ROLE timeouts_reader SET idle_in_transaction_session_timeout = '2s';
+        ";
+        admin.batch_execute(sql).await.unwrap();
+        let open = async |parameters, query| {
+            let table = open_as("timeouts_reader", parameters, Some(query)).await;
+            table.unwrap()
+        };
 
+        let slow = "SELECT 1::bigint AS id FROM pg_sleep(3)";
+        let table = open("", slow).await;
+        let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+        assert!(error.contains("statement timeout"), "{error}");
+        let table = open("?options=-c%20statement_timeout%3D0", slow).await;
+        let batches = read(table, "SELECT * FROM data").await.unwrap();
+        assert_eq!(numbers(&batches), [1]);
+
+        let table = open("", "SELECT 1::bigint AS id").await;
+        let closed = "NOT EXISTS (
+            SELECT FROM pg_stat_activity WHERE usename = 'timeouts_reader'
+        )";
+        wait_until(&admin, closed).await;
         let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
         assert!(error.contains("idle-in-transaction timeout"), "{error}");
     }
 
-    /// Forwards one connection to the server, and closes it after the last row of a COPY.
-    async fn close_after_the_last_row(client: &mut TcpStream, server_port: u16) {
-        // a CopyData message of 6 bytes with a field count of -1
-        const TRAILER: &[u8] = b"d\0\0\0\x06\xff\xff";
-
+    /// Forwards one connection to the server, and closes it after the server sent `last_bytes`.
+    async fn close_after(last_bytes: &[u8], client: &mut TcpStream, server_port: u16) {
         let mut server = TcpStream::connect(("127.0.0.1", server_port))
             .await
             .unwrap();
@@ -1367,12 +1574,12 @@ mod tests {
             loop {
                 let start = received.len();
                 from_server.read_buf(&mut received).await.unwrap();
-                let trailer = received
-                    .windows(TRAILER.len())
-                    .position(|bytes| bytes == TRAILER);
-                let end = trailer.map_or(received.len(), |start| start + TRAILER.len());
+                let last = received
+                    .windows(last_bytes.len())
+                    .position(|bytes| bytes == last_bytes);
+                let end = last.map_or(received.len(), |start| start + last_bytes.len());
                 to_client.write_all(&received[start..end]).await.unwrap();
-                if trailer.is_some() {
+                if last.is_some() {
                     break;
                 }
             }
@@ -1385,23 +1592,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
-    async fn a_connection_that_closes_before_the_server_confirms_the_copy_is_an_error() {
-        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let query = Some("SELECT id FROM generate_series(1, 3) AS id");
-        let mut reference = reference("postgres", "127.0.0.1", "", query);
-        let server_port = reference.port;
-        reference.port = proxy.local_addr().unwrap().port();
-        let proxy = tokio::spawn(async move {
-            let (mut client, _) = proxy.accept().await.unwrap();
-            close_after_the_last_row(&mut client, server_port).await;
-        });
+    async fn a_connection_that_closes_during_a_copy_is_an_error() {
+        // CopyData messages with the second row, and with the field count of -1 after the last one
+        const SECOND_ROW: &[u8] = b"d\0\0\0\x0e\0\x01\0\0\0\x04\0\0\0\x02";
+        const TRAILER: &[u8] = b"d\0\0\0\x06\xff\xff";
 
-        let password = Some(PASSWORD.to_vec());
-        let table = PostgresTable::open(reference, password, false, MAX_CONNECTIONS)
-            .await
-            .unwrap();
-        let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
-        assert!(error.contains("connection closed"), "{error}");
-        proxy.await.unwrap();
+        for (last_bytes, expected) in [
+            (SECOND_ROW, "cannot read from Postgres"),
+            (&SECOND_ROW[..9], "cannot read from Postgres"),
+            (TRAILER, "Postgres did not complete the COPY"),
+        ] {
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let query = Some("SELECT id FROM generate_series(1, 3) AS id");
+            let mut reference = reference("postgres", "127.0.0.1", "", query);
+            let server_port = reference.port;
+            reference.port = proxy.local_addr().unwrap().port();
+            let proxy = tokio::spawn(async move {
+                let (mut client, _) = proxy.accept().await.unwrap();
+                close_after(last_bytes, &mut client, server_port).await;
+            });
+
+            let table = open_reference(reference).await.unwrap();
+            let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+            assert!(error.contains(expected), "{error}");
+            proxy.await.unwrap();
+        }
     }
 }
