@@ -230,8 +230,8 @@ fn redact_passwords(reference: &str) -> String {
     let password_start = authority_start + colon + 1;
     let password_end = match redacted[password_start..].rfind('@') {
         Some(at) => password_start + at,
-        // the colon belongs to a port or an IPv6 address
-        None if Url::parse(reference).is_ok() => return redacted,
+        // the colon belongs to a port, an IPv6 address, or a path after an empty authority
+        None if Url::parse(reference).is_ok_and(|url| url.has_authority()) => return redacted,
         None => redacted.len(),
     };
     redacted.replace_range(password_start..password_end, REDACTED);
@@ -240,22 +240,21 @@ fn redact_passwords(reference: &str) -> String {
 
 fn redact_parameters(query: &str) -> String {
     let mut redacted = Vec::new();
-    let mut in_password = false;
     for parameter in query.split('&') {
-        // an unescaped `&` in a password leaves the rest of it here
-        if in_password && !parameter.contains('=') {
-            continue;
-        }
-        in_password = form_urlencoded::parse(parameter.as_bytes()).any(|(name, value)| {
+        let has_password = form_urlencoded::parse(parameter.as_bytes()).any(|(name, value)| {
             format!("{name}={value}")
                 .to_ascii_lowercase()
                 .contains("password=")
         });
-        redacted.push(match parameter.split_once('=') {
-            _ if !in_password => parameter.to_owned(),
-            Some((name, _)) => format!("{name}={REDACTED}"),
-            None => REDACTED.to_owned(),
-        });
+        if has_password {
+            redacted.push(match parameter.split_once('=') {
+                Some((name, _)) => format!("{name}={REDACTED}"),
+                None => REDACTED.to_owned(),
+            });
+            // an unescaped `&` can be part of the password, so nothing after it is safe to print
+            break;
+        }
+        redacted.push(parameter.to_owned());
     }
     redacted.join("&")
 }

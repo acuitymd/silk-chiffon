@@ -142,7 +142,7 @@ fn provider_errors_print_references_without_passwords_unchanged() {
 }
 
 #[test]
-fn provider_errors_redact_only_the_password_of_a_valid_reference() {
+fn provider_errors_keep_the_text_before_a_password_and_after_a_user_part() {
     for (reference, printed) in [
         (
             "svc://reader:hunter2@db.example.com:5432/sales/public/orders?sslmode=require",
@@ -150,7 +150,7 @@ fn provider_errors_redact_only_the_password_of_a_valid_reference() {
         ),
         (
             "svc://db.example.com/sales?connect_timeout=5&password=hunter2&sslmode=require",
-            "svc://db.example.com/sales?connect_timeout=5&password=<redacted>&sslmode=require",
+            "svc://db.example.com/sales?connect_timeout=5&password=<redacted>",
         ),
         (
             "svc://db.example.com/sales?Pass%77ord=hunter2",
@@ -184,12 +184,15 @@ fn provider_errors_redact_passwords_in_malformed_references() {
         // the wrong number of slashes
         "svc:reader:hunter2@db.example.com/sales",
         "svc:/reader:hunter2@db.example.com/sales",
+        "svc:reader:hunter2/sales",
+        "svc:/reader:hunter2/sales",
         "svc:///reader:hunter2@db.example.com/sales",
         "svc://db example/sales?password=hunter2",
         "svc://db.example.com/sales?password=x@hunter2",
         "svc://db.example.com/sales?password=x?hunter2",
         "svc://db.example.com/sales?password=x#hunter2",
         "svc://db.example.com/sales?password=x&hunter2&sslmode=require",
+        "svc://db.example.com/sales?password=x&hunter2=y",
         "svc://db.example.com/sales?password%3Dhunter2",
     ] {
         let printed = printed_reference(reference);

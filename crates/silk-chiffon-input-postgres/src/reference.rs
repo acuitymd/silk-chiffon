@@ -21,8 +21,7 @@ const PARAMETERS: [&str; 5] = [
 pub(crate) struct PostgresReference {
     pub(crate) host: Host,
     pub(crate) port: u16,
-    /// `None` when neither the URL nor `PGUSER` names one.
-    pub(crate) user: Option<String>,
+    pub(crate) user: String,
     pub(crate) database: String,
     pub(crate) tls: TlsSettings,
     /// `None` sets no limit.
@@ -109,6 +108,8 @@ pub(crate) enum PostgresReferenceError {
     TwoHosts,
     #[error("no Postgres host; put one in the URL or set PGHOST")]
     MissingHost,
+    #[error("no Postgres user; put one in the URL or set PGUSER")]
+    MissingUser,
     #[error("{name} must be {expected}")]
     InvalidSetting {
         name: &'static str,
@@ -199,15 +200,27 @@ impl PostgresReference {
                 .get(),
             None => DEFAULT_PORT,
         };
-        let mode = match setting("sslmode", "PGSSLMODE")? {
-            Some((name, mode)) => {
+        let (_, user) = setting("user", "PGUSER")?.ok_or(PostgresReferenceError::MissingUser)?;
+        let root_certificate =
+            setting("sslrootcert", "PGSSLROOTCERT")?.map(|(_, path)| PathBuf::from(path));
+        let sslmode = setting("sslmode", "PGSSLMODE")?
+            .map(|(name, mode)| {
                 TlsMode::from_sslmode(&mode).ok_or(PostgresReferenceError::InvalidSetting {
                     name,
                     expected: "verify-full, verify-ca, require, or disable; prefer and allow can fall back to an unencrypted connection",
-                })?
+                })
+            })
+            .transpose()?;
+        let mode = match (&host, sslmode) {
+            // as in libpq, because Postgres does not offer TLS on Unix sockets
+            (Host::SocketDirectory(_), _) => TlsMode::Disable,
+            // as in libpq, so a URL that checks the certificate chain in psql checks it here too
+            (Host::Tcp(_), Some(TlsMode::Require)) if root_certificate.is_some() => {
+                TlsMode::VerifyCa
             }
-            None if host.is_local() => TlsMode::Disable,
-            None => TlsMode::VerifyFull,
+            (Host::Tcp(_), Some(mode)) => mode,
+            (Host::Tcp(host), None) if is_loopback(host) => TlsMode::Disable,
+            (Host::Tcp(_), None) => TlsMode::VerifyFull,
         };
         let connect_timeout = match settings.get("connect_timeout") {
             Some(seconds) => seconds
@@ -223,32 +236,16 @@ impl PostgresReference {
         Ok(Self {
             host,
             port,
-            user: setting("user", "PGUSER")?.map(|(_, user)| user),
+            user,
             database,
             tls: TlsSettings {
                 mode,
-                root_certificate: setting("sslrootcert", "PGSSLROOTCERT")?
-                    .map(|(_, path)| path.into()),
+                root_certificate,
             },
             connect_timeout,
             options: setting("options", "PGOPTIONS")?.map(|(_, options)| options),
             source,
         })
-    }
-}
-
-impl Host {
-    /// Whether the connection stays on this machine.
-    fn is_local(&self) -> bool {
-        match self {
-            Self::Tcp(host) => {
-                host.eq_ignore_ascii_case("localhost")
-                    || host
-                        .parse::<IpAddr>()
-                        .is_ok_and(|address| address.is_loopback())
-            }
-            Self::SocketDirectory(_) => true,
-        }
     }
 }
 
@@ -262,6 +259,13 @@ impl TlsMode {
             _ => None,
         }
     }
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Whether the URL has the shape `user:password@host`, even if it also parses without a password.
@@ -350,7 +354,7 @@ fn decode(text: &str) -> Result<String, PostgresReferenceError> {
 mod tests {
     use super::*;
 
-    const TABLE: &str = "postgres://db.example.com/sales/public/orders";
+    const TABLE: &str = "postgres://reader@db.example.com/sales/public/orders";
 
     fn parse_with_env(
         input: &str,
@@ -365,11 +369,14 @@ mod tests {
     }
 
     fn parse(input: &str) -> Result<PostgresReference, PostgresReferenceError> {
-        parse_with_env(input, &[])
+        parse_with_env(input, &[("PGUSER", "reader")])
     }
 
     fn parse_query(input: &str) -> Result<PostgresReference, PostgresReferenceError> {
-        PostgresReference::parse(input, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+        PostgresReference::parse(input, Some("SELECT 1"), |name| match name {
+            "PGUSER" => Ok("reader".to_owned()),
+            _ => Err(VarError::NotPresent),
+        })
     }
 
     fn message<T: fmt::Debug>(result: Result<T, PostgresReferenceError>) -> String {
@@ -399,7 +406,7 @@ mod tests {
             PostgresReference {
                 host: tcp("db.example.com"),
                 port: 6543,
-                user: Some("reader".to_owned()),
+                user: "reader".to_owned(),
                 database: "sales".to_owned(),
                 tls: TlsSettings {
                     mode: TlsMode::VerifyCa,
@@ -447,7 +454,7 @@ mod tests {
         let reference =
             parse("postgres://Re%40der@db.example.com/Sales%2FEU/a.B+c/%22Orders%22%20%2541")
                 .unwrap();
-        assert_eq!(reference.user.as_deref(), Some("Re@der"));
+        assert_eq!(reference.user, "Re@der");
         assert_eq!(reference.database, "Sales/EU");
         assert_eq!(reference.source, table("a.B+c", "\"Orders\" %41"));
 
@@ -487,6 +494,17 @@ mod tests {
             message(parse("postgres:///sales/public/orders?host=db.example.com"))
                 .contains("socket directory")
         );
+    }
+
+    #[test]
+    fn a_missing_user_is_an_error() {
+        for input in [
+            "postgres://db.example.com/sales/public/orders",
+            "postgres://@db.example.com/sales/public/orders",
+        ] {
+            let error = message(parse_with_env(input, &[("PGUSER", "")]));
+            assert!(error.contains("URL") && error.contains("PGUSER"), "{error}");
+        }
     }
 
     #[test]
@@ -534,7 +552,7 @@ mod tests {
         let reference = parse_with_env("postgres:///sales/public/orders", &env).unwrap();
         assert_eq!(reference.host, tcp("env.example.com"));
         assert_eq!(reference.port, 6543);
-        assert_eq!(reference.user.as_deref(), Some("env-reader"));
+        assert_eq!(reference.user, "env-reader");
         assert_eq!(reference.tls.mode, TlsMode::VerifyCa);
         assert_eq!(reference.tls.root_certificate, Some("/etc/env.pem".into()));
         assert_eq!(reference.options.as_deref(), Some("-c geqo=off"));
@@ -561,7 +579,10 @@ mod tests {
             parse(TABLE)
         );
 
-        let socket = parse_with_env("postgres:///sales/public/orders", &[("PGHOST", "/tmp")]);
+        let socket = parse_with_env(
+            "postgres://reader@/sales/public/orders",
+            &[("PGHOST", "/tmp")],
+        );
         assert_eq!(socket.unwrap().host, Host::SocketDirectory("/tmp".into()));
     }
 
@@ -587,6 +608,45 @@ mod tests {
             let error = message(parse(&format!("{TABLE}?sslmode={mode}")));
             assert!(error.contains("sslmode"), "{mode}: {error}");
         }
+    }
+
+    #[test]
+    fn require_verifies_the_chain_when_there_is_a_root_certificate() {
+        let mode = |parameters: &str, env: &[(&str, &str)]| {
+            parse_with_env(&format!("{TABLE}{parameters}"), env)
+                .unwrap()
+                .tls
+                .mode
+        };
+        let certificate = ("PGSSLROOTCERT", "/etc/ca.pem");
+
+        for (parameters, env) in [
+            ("?sslmode=require&sslrootcert=/etc/ca.pem", &[][..]),
+            ("?sslmode=require", &[certificate]),
+            ("?sslrootcert=/etc/ca.pem", &[("PGSSLMODE", "require")]),
+            ("", &[("PGSSLMODE", "require"), certificate]),
+        ] {
+            assert_eq!(mode(parameters, env), TlsMode::VerifyCa, "{parameters}");
+        }
+        // the certificate raises only `require`
+        assert_eq!(mode("?sslmode=disable", &[certificate]), TlsMode::Disable);
+        assert_eq!(mode("", &[certificate]), TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn sockets_never_use_tls() {
+        let socket = "postgres://reader@/sales/public/orders?host=/tmp";
+        for (parameters, env) in [
+            ("&sslmode=verify-full", &[][..]),
+            ("&sslmode=require&sslrootcert=/etc/ca.pem", &[]),
+            ("", &[("PGSSLMODE", "verify-full")]),
+        ] {
+            let reference = parse_with_env(&format!("{socket}{parameters}"), env).unwrap();
+            assert_eq!(reference.tls.mode, TlsMode::Disable, "{parameters}");
+        }
+
+        let error = message(parse(&format!("{socket}&sslmode=prefer")));
+        assert!(error.contains("sslmode"), "{error}");
     }
 
     #[test]
