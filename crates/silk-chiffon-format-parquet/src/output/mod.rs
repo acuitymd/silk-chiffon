@@ -518,9 +518,9 @@ impl Sink {
             builder = builder.set_encoding((*encoding).into());
         }
 
-        // only apply automatic type-based encodings for V2
-        // V1 uses PLAIN for maximum compatibility (matches DuckDB behavior)
-        if writer_version == WriterVersion::V2 {
+        // only apply automatic type-based encodings for V2 without --parquet-encoding, which replaces
+        // them; V1 uses PLAIN for maximum compatibility (matches DuckDB behavior)
+        if writer_version == WriterVersion::V2 && default_encoding.is_none() {
             for field in schema.fields() {
                 let col_path = ColumnPath::from(field.name().as_str());
                 let encoding = Self::resolve_v2_encoding_overridess(field.data_type());
@@ -3089,6 +3089,40 @@ mod tests {
                 encodings["int_col"].contains(&ParquetEncoding::PLAIN),
                 "V1 int_col should use PLAIN"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn test_default_encoding_replaces_the_v2_encodings_of_every_type() {
+            let temp_dir = tempdir().unwrap();
+            let output_path = temp_dir.path().join("output.parquet");
+
+            let schema = numeric_schema();
+            let batch = create_numeric_batch(&schema);
+
+            let options = OutputConfig::new()
+                .with_writer_version(WriterVersion::V2)
+                .with_no_dictionary(true)
+                .with_encoding(Some(Encoding::Plain));
+
+            let mut sink = Sink::create(
+                prepared_local_output_target(&output_path),
+                &schema,
+                &options,
+                test_runtimes(),
+            )
+            .unwrap();
+            sink.write_batch(batch).await.unwrap();
+            Box::new(sink).finish().await.unwrap();
+
+            for (column, encodings) in get_column_encodings(&output_path) {
+                assert!(
+                    encodings.iter().all(|encoding| matches!(
+                        encoding,
+                        ParquetEncoding::PLAIN | ParquetEncoding::RLE
+                    )),
+                    "{column} should use PLAIN, got {encodings:?}"
+                );
+            }
         }
 
         #[tokio::test(flavor = "multi_thread")]
