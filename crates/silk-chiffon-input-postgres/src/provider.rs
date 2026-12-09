@@ -185,8 +185,9 @@ mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
     use arrow::{
-        array::{AsArray, RecordBatch},
-        datatypes::{Int32Type, Int64Type},
+        array::{Array, ArrayRef, AsArray, RecordBatch},
+        datatypes::{DataType, Int32Type, Int64Type},
+        util::display::array_value_to_string,
     };
     use datafusion::{
         common::DataFusionError,
@@ -770,6 +771,141 @@ mod tests {
         admin.batch_execute("DELETE FROM orders").await.unwrap();
         finish(&mut streams, &mut batches).await;
         assert_all_orders(&batches);
+    }
+
+    /// Types whose values can be large, with the SQL that makes a value from the text `big`, and the SQL
+    /// that prints the value.
+    const LARGE_TYPES: [(&str, &str, &str); 4] = [
+        ("text", "big", "value"),
+        ("bytea", "convert_to(big, 'UTF8')", "encode(value, 'hex')"),
+        ("jsonb", "jsonb_build_object('big', big)", "value::text"),
+        (
+            "text[]",
+            "ARRAY[big, NULL, 'small']",
+            "array_to_string(value, ',', 'NULL')",
+        ),
+    ];
+
+    /// How Postgres can store large values, with the result of `pg_column_compression` for them.
+    const LARGE_STORAGE: [(&str, Option<&str>); 3] = [
+        ("STORAGE EXTERNAL", None),
+        ("COMPRESSION pglz", Some("pglz")),
+        ("COMPRESSION lz4", Some("lz4")),
+    ];
+
+    /// Prints the values as the SQL in `LARGE_TYPES` does.
+    fn print_large(array: &ArrayRef) -> Vec<Option<String>> {
+        let print = |row| match array.data_type() {
+            DataType::List(_) => {
+                let items = array.as_list::<i32>().value(row);
+                let items = items.as_string::<i32>().iter();
+                let items = items.map(|item| item.unwrap_or("NULL"));
+                items.collect::<Vec<_>>().join(",")
+            }
+            _ => array_value_to_string(array, row).unwrap(),
+        };
+        (0..array.len())
+            .map(|row| array.is_valid(row).then(|| print(row)))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn values_in_toast_are_complete_although_another_session_replaces_them() {
+        let columns = LARGE_STORAGE.map(|storage| LARGE_TYPES.map(|large| (storage, large)));
+        let columns = columns.as_flattened();
+        let list = |sql: &dyn Fn(usize) -> String| {
+            let sql = (0..columns.len()).map(sql).collect::<Vec<_>>();
+            sql.join(", ")
+        };
+        let replace = |seed| {
+            let values = list(&|index| {
+                let (_, (_, value, _)) = columns[index];
+                format!("c{index} = (SELECT {value} FROM big('{seed}-{index}-' || id) AS big)")
+            });
+            format!("UPDATE orders SET {values} WHERE id % 10 = 0")
+        };
+
+        // Random digits that appear twice, so 4 kB compress to more than the 2 kB that a row can have in
+        // the table. pglz stores a value uncompressed if nothing repeats in its first 1,024 bytes.
+        let admin = create_schema("toast").await;
+        let sql = format!(
+            "
+            CREATE FUNCTION big(seed text) RETURNS text LANGUAGE sql AS $$
+                SELECT repeat('-', 64) || repeat(string_agg(md5(seed || n), '' ORDER BY n), 2)
+                FROM generate_series(1, 70) AS n
+            $$;
+            CREATE TABLE orders (id int, padding text, {})
+                WITH (fillfactor = 10, autovacuum_enabled = off);
+            ALTER TABLE orders ALTER padding SET STORAGE PLAIN, {};
+            INSERT INTO orders (id, padding)
+                SELECT id, repeat('x', 500) FROM generate_series(1, 2500) AS id;
+            {};
+            ",
+            list(&|index| format!("c{index} {}", columns[index].1.0)),
+            list(&|index| format!("ALTER c{index} SET {}", columns[index].0.0)),
+            replace("old"),
+        );
+        admin.batch_execute(&sql).await.unwrap();
+
+        let sql =
+            "SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'orders'::regclass";
+        let toast = admin.query_one(sql, &[]).await.unwrap();
+        let sql = format!(
+            "SELECT count(DISTINCT chunk_id) FROM {}",
+            toast.get::<_, &str>(0)
+        );
+        let outside_the_table = admin.query_one(&sql, &[]).await.unwrap().get::<_, i64>(0);
+        assert_eq!(outside_the_table, 250 * 12);
+        for (index, ((_, compression), _)) in columns.iter().enumerate() {
+            let sql = format!(
+                "SELECT DISTINCT pg_column_compression(c{index}) FROM orders WHERE id % 10 = 0"
+            );
+            let row = admin.query_one(&sql, &[]).await.unwrap();
+            assert_eq!(row.get::<_, Option<&str>>(0), *compression, "c{index}");
+        }
+
+        let printed = list(&|index| {
+            let (_, (_, _, print)) = columns[index];
+            format!("(SELECT {print} FROM (SELECT c{index} AS value) AS large)")
+        });
+        let sql = format!("SELECT id, ARRAY[{printed}] FROM orders ORDER BY id");
+        let rows = admin.query(&sql, &[]).await.unwrap();
+        let expected = rows.iter().map(|row| (row.get(0), row.get(1)));
+        let expected = expected.collect::<Vec<(i32, Vec<Option<String>>)>>();
+
+        let table = open("/toast/orders", None).await.unwrap();
+        admin.batch_execute(&replace("new")).await.unwrap();
+        admin.batch_execute("VACUUM orders").await.unwrap();
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+        assert_eq!(plan.output_partitioning().partition_count(), 3);
+        let (mut streams, mut batches) = start_partitions(&plan, &context).await;
+        admin.batch_execute(&replace("newest")).await.unwrap();
+        admin.batch_execute("VACUUM orders").await.unwrap();
+        finish(&mut streams, &mut batches).await;
+
+        let mut actual = Vec::new();
+        for batch in batches {
+            let columns = batch.columns()[2..].iter().map(print_large);
+            let columns = columns.collect::<Vec<_>>();
+            for (row, id) in batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .enumerate()
+            {
+                let values = columns.iter().map(|column| column[row].clone());
+                actual.push((*id, values.collect::<Vec<_>>()));
+            }
+        }
+        actual.sort_unstable();
+        assert_eq!(actual.len(), 2500);
+        for ((id, actual), (expected_id, expected)) in actual.iter().zip(&expected) {
+            assert_eq!(id, expected_id);
+            for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert!(actual == expected, "c{index} of row {id} has another value");
+            }
+        }
     }
 
     /// Opens the `orders` of `schema` on the standby.
