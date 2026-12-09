@@ -10,7 +10,8 @@
 hashes of the row number, so every server gets the same rows. A row has twelve columns of integers,
 dates, decimals, floats, booleans, and text, two of them with nulls, and takes about 150 bytes.
 
-`run` times these cases, and prints the median, fastest, and slowest wall time of each:
+`run` times these cases. It prints each time when it is measured, and at the end the median, fastest,
+and slowest wall time of each case:
 
     psql           COPY of the whole table in the binary format, over one connection, to a file
     1, 2, 4, 8     silk-chiffon with that --postgres-max-connections, to an uncompressed Arrow file
@@ -145,6 +146,7 @@ def run(arguments: argparse.Namespace) -> None:
                 else:
                     copy_with_silk_chiffon(binary, url, output, case, partitions)
                 seconds[case].append(time.perf_counter() - start)
+                print(f"{case}: {seconds[case][-1]:.2f} s", flush=True)
                 if case != "psql" and (totals := file_totals(output)) != expected:
                     raise SystemExit(f"{case} connections: read {totals} instead of {expected}")
 
