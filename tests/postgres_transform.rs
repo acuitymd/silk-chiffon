@@ -787,7 +787,7 @@ async fn intervals_keep_what_each_format_can_store() {
 
     let negative = "column 'value' has a negative interval";
     let too_long = "column 'value' has an interval whose time is more than 4294967295 milliseconds";
-    let no_intervals = "not implemented for Arrow data type Interval(MonthDayNano)";
+    let no_intervals = "Vortex cannot store column 'value'";
     for (format, value, expected) in [
         ("parquet", "interval '-1 month'", negative),
         ("parquet", "interval '1 month -1 day'", negative),
