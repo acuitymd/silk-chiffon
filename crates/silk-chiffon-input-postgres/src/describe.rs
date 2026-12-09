@@ -5,7 +5,10 @@ use std::{collections::HashSet, sync::Arc};
 use anyhow::{Context, Result, bail};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use postgres_protocol::escape::escape_identifier;
-use tokio_postgres::{Column, types::Type};
+use tokio_postgres::{
+    Column,
+    types::{Kind, Type},
+};
 
 use crate::{
     reference::Source,
@@ -87,6 +90,18 @@ const RELATION_SQL: &str = "
         ) AS stores_rows
     FROM pg_catalog.pg_class AS relation
     WHERE relation.oid = $1::text::regclass
+";
+
+/// Returns the types among `$1` that have an element type but are not its array type.
+///
+/// tokio-postgres takes every type with an element type for an array. A base type made with
+/// `CREATE TYPE ... (ELEMENT = ...)` has its own binary format, though, and only the array types that
+/// Postgres creates for other types use the format of an array.
+const NOT_ARRAYS_SQL: &str = "
+    SELECT type.oid
+    FROM pg_catalog.pg_type AS type
+    JOIN pg_catalog.pg_type AS element ON element.oid = type.typelem
+    WHERE type.oid = ANY($1) AND element.typarray <> type.oid
 ";
 
 pub(crate) struct DescribedSource {
@@ -191,14 +206,15 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
                 .column_id()
                 .is_some_and(|id| bytewise_columns.contains(&id))
     });
-    let schema = arrow_schema(statement.columns(), |column| {
+    let types = postgres_types(session, statement.columns()).await?;
+    let schema = arrow_schema(statement.columns(), &types, |column| {
         column
             .column_id()
             .is_none_or(|id| !stores_rows || !non_null_columns.contains(&id))
     });
     Ok(DescribedSource {
         schema,
-        types: postgres_types(statement.columns()),
+        types,
         bytewise_text: bytewise_text.collect(),
         relation: Some(Relation {
             kind: char::from(row.get::<_, i8>("relkind").cast_unsigned()),
@@ -224,20 +240,25 @@ async fn describe_query(session: &Session, query: &str) -> Result<DescribedSourc
             );
         }
     }
+    let types = postgres_types(session, statement.columns()).await?;
     Ok(DescribedSource {
-        schema: arrow_schema(statement.columns(), |_| true),
-        types: postgres_types(statement.columns()),
+        schema: arrow_schema(statement.columns(), &types, |_| true),
+        types,
         bytewise_text: vec![false; statement.columns().len()],
         relation: None,
     })
 }
 
-fn arrow_schema(columns: &[Column], is_nullable: impl Fn(&Column) -> bool) -> SchemaRef {
-    let fields = columns.iter().map(|column| {
+fn arrow_schema(
+    columns: &[Column],
+    types: &[Type],
+    is_nullable: impl Fn(&Column) -> bool,
+) -> SchemaRef {
+    let fields = columns.iter().zip(types).map(|(column, postgres_type)| {
         let nullable = is_nullable(column);
         arrow_field(
             column.name(),
-            column.type_(),
+            postgres_type,
             column.type_modifier(),
             nullable,
         )
@@ -248,11 +269,55 @@ fn arrow_schema(columns: &[Column], is_nullable: impl Fn(&Column) -> bool) -> Sc
     Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
 
-fn postgres_types(columns: &[Column]) -> Vec<Type> {
-    columns
+/// Returns the type of each column, in which only real arrays are arrays.
+async fn postgres_types(session: &Session, columns: &[Column]) -> Result<Vec<Type>> {
+    let mut arrays = Vec::new();
+    for column in columns {
+        looked_up_arrays(column.type_(), &mut arrays);
+    }
+    let not_arrays = if arrays.is_empty() {
+        Vec::new()
+    } else {
+        let rows = session.client.query(NOT_ARRAYS_SQL, &[&arrays]).await?;
+        rows.iter().map(|row| row.get::<_, u32>(0)).collect()
+    };
+    Ok(columns
         .iter()
-        .map(|column| column.type_().clone())
-        .collect()
+        .map(|column| without_false_arrays(column.type_(), &not_arrays))
+        .collect())
+}
+
+/// Adds the arrays in `postgres_type` that tokio-postgres looked up in the catalog. It knows the built-in
+/// ones.
+fn looked_up_arrays(postgres_type: &Type, oids: &mut Vec<u32>) {
+    match postgres_type.kind() {
+        Kind::Array(element) => {
+            if Type::from_oid(postgres_type.oid()).is_none() {
+                oids.push(postgres_type.oid());
+            }
+            looked_up_arrays(element, oids);
+        }
+        Kind::Domain(base) => looked_up_arrays(base, oids),
+        _ => {}
+    }
+}
+
+fn without_false_arrays(postgres_type: &Type, not_arrays: &[u32]) -> Type {
+    let kind = match postgres_type.kind() {
+        Kind::Array(_) if not_arrays.contains(&postgres_type.oid()) => Kind::Simple,
+        Kind::Array(element) => Kind::Array(without_false_arrays(element, not_arrays)),
+        Kind::Domain(base) => Kind::Domain(without_false_arrays(base, not_arrays)),
+        _ => return postgres_type.clone(),
+    };
+    if &kind == postgres_type.kind() {
+        return postgres_type.clone();
+    }
+    Type::new(
+        postgres_type.name().to_owned(),
+        postgres_type.oid(),
+        kind,
+        postgres_type.schema().to_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -584,6 +649,20 @@ mod tests {
             CREATE TABLE orders (id int);
             CREATE EXTENSION hstore;
             CREATE EXTENSION citext;
+            -- a base type with an element type, in the format of a point
+            CREATE TYPE pair;
+            CREATE FUNCTION pair_in(cstring) RETURNS pair
+                LANGUAGE internal IMMUTABLE STRICT AS 'point_in';
+            CREATE FUNCTION pair_out(pair) RETURNS cstring
+                LANGUAGE internal IMMUTABLE STRICT AS 'point_out';
+            CREATE FUNCTION pair_recv(internal) RETURNS pair
+                LANGUAGE internal IMMUTABLE STRICT AS 'point_recv';
+            CREATE FUNCTION pair_send(pair) RETURNS bytea
+                LANGUAGE internal IMMUTABLE STRICT AS 'point_send';
+            CREATE TYPE pair (
+                INPUT = pair_in, OUTPUT = pair_out, RECEIVE = pair_recv, SEND = pair_send,
+                INTERNALLENGTH = 16, ELEMENT = float8, ALIGNMENT = double
+            );
         ";
         admin.batch_execute(sql).await.unwrap();
 
@@ -605,6 +684,8 @@ mod tests {
             ("NULL::other_types.hstore[]", "other_types._hstore"),
             ("NULL::other_types.citext", "other_types.citext"),
             ("NULL::other_types.citext[]", "other_types._citext"),
+            ("'(1,2)'::other_types.pair", "other_types.pair"),
+            ("ARRAY['(1,2)'::other_types.pair]", "other_types._pair"),
             // pseudo-types, which only a query can return
             ("ROW(1, 'a')", "record"),
             ("ARRAY[ROW(1, 'a')]", "_record"),
