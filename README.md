@@ -147,7 +147,7 @@ Parameters and environment variables have the same names as in `psql`. A value i
 
 For a Unix socket, percent-encode its directory and use it as the host: `postgres://reader@%2Fvar%2Frun%2Fpostgresql/sales/public/orders`.
 
-**Passwords.** Each line of a password file is `host:port:database:user:password`, where `*` matches any value. A file that others can access is ignored with a warning, so run `chmod 600` on it. A short-lived token can be the password. It has to be valid when a connection opens, which can be late in the command, for example when the second side of a join is read. With `--postgres-max-connections 1`, every connection opens before the first row is read. Client certificates, Kerberos, and service files are not supported.
+**Passwords.** Each line of a password file is `host:port:database:user:password`, where `*` matches any value. A file that others can access is ignored with a warning, so run `chmod 600` on it. A short-lived token can be the password. It has to be valid when a connection opens, which can be late in the command, for example when the second side of a join is read. With `--postgres-max-connections 1`, every connection opens before the first row is read, unless a recursive `--query` stops reading `data` early. Client certificates, Kerberos, and service files are not supported.
 
 **TLS.** `verify-full` checks that the certificate comes from a trusted authority and contains the host name from the URL. If the server has a private authority, pass that authority's certificate:
 
@@ -218,10 +218,11 @@ silk-chiffon transform \
   --to recent.parquet
 ```
 
-**Literals.** Two types need a special form in `--query`:
+**Literals.** Some literals need a special form in `--query`:
 
 - **`uuid`:** use the 32 hex digits, as in `WHERE id = X'a0eebc999c0b4ef8bb6d6bb9bd380a11'`. A comparison with text is an error.
-- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes.
+- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes. For some very wide columns, such as `numeric(45,38)`, Postgres applies the filter only if the integer is quoted too.
+- **`timestamp` and `timestamptz`:** write `TIMESTAMP(6)` before a time that is earlier than 1677-09-22 or later than 2262-04-11, as in `WHERE valid_to < TIMESTAMP(6) '9999-12-31'`. Otherwise DataFusion reads it in nanoseconds, which cannot hold such a time, and the command fails. This applies to the timestamp columns of every input too.
 
 #### Grants and row-level security
 
@@ -314,7 +315,7 @@ These are not split, and one connection reads them:
 - a table with a `--query` filter for which Postgres uses an index
 - every table on a server older than Postgres 14
 
-`--postgres-max-connections` is a limit for the whole command, with all of its tables and servers. Every `--from` gets one connection, even if that exceeds the limit. If `--query` reads `data` more than once, for example to join it with itself, every `--from` gets one for each time. A command with ten tables therefore uses ten connections, and with the default limit it usually reads each table with one.
+`--postgres-max-connections` is a limit for the whole command, with all of its tables and servers. Every `--from` gets one connection, even if that exceeds the limit. If `--query` reads `data` more than once, for example to join it with itself, every `--from` gets one for each time. A command with ten tables therefore uses ten connections, and with the default limit it usually reads each table with one. If a recursive `--query` stops reading `data` early in one round, for example because of a `LIMIT`, the next round opens a new connection, even if that exceeds the limit.
 
 The other connections open when the command starts to read a table and the limit has room for them. They close when no range is left, so the second side of a join can use those of the first. A table does not get more of them later, when the command has finished reading the others. If the server refuses one of them because it has too many connections, or if another session is waiting to change the table, the command continues without it.
 
@@ -333,7 +334,7 @@ All connections of one `--from` read the same snapshot, which is taken when the 
 The snapshot does not cover every change to the tables themselves. These cases are rare, and the command reports no error for them:
 
 - **Missing rows:** one transaction drops a partition, inserts its rows into another partition, and commits while the read is starting.
-- **Missing rows:** the query or view calls a function, and the table that the function reads is replaced while the read is starting, for example with `TRUNCATE` and `INSERT`.
+- **Missing rows:** the query or view calls a function, and the table that the function reads is replaced after the command started but before the function first runs, for example with `TRUNCATE` and `INSERT`. In a join, the function can run much later than the command starts.
 - **Additional rows:** another session attaches a partition or adds an inheritance child during the command.
 
 The transaction can stay open until the command ends, which includes sorting and writing the output. While it is open:
@@ -359,7 +360,7 @@ silk-chiffon transform \
   --to orders.parquet
 ```
 
-If the command fails or you stop it, for example with Ctrl-C, its queries can still be running. Postgres 14 and later cancel them after about a second, unless the server, the role, or `options` sets `client_connection_check_interval` to another value. Servers that are older or run on Windows can continue to run a `--postgres-query` until it has rows to send.
+If the command fails or you stop it, for example with Ctrl-C, its queries can still be running. Postgres 14 and later cancel them after about a second, unless the server, the role, or `options` sets `client_connection_check_interval` to another value. Servers that are older or run on Windows, and Postgres 14 on macOS, can continue to run a `--postgres-query` until it has rows to send.
 
 ### Seeded live cloud soak
 
