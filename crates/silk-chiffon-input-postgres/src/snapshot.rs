@@ -106,7 +106,13 @@ impl SourceSnapshot {
         let Some(counted) = self.limit.add_extra() else {
             return Ok(None);
         };
-        match self.open_session(counted, queue.tasks()).await {
+        // A pooler such as PgBouncer can accept the connection, and then wait for a connection to the
+        // server that only the end of the read frees.
+        let session = tokio::select! {
+            session = self.open_session(counted, queue.tasks()) => session,
+            () = queue.emptied() => return Ok(None),
+        };
+        match session {
             Ok(session) => Ok(Some(session)),
             Err(error) => match sql_state(&error) {
                 // the server, the database, or the role has no free connection, or someone waits to

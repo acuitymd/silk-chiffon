@@ -1,8 +1,11 @@
 //! The statements that read a source.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use datafusion::sql::sqlparser::{
@@ -10,6 +13,7 @@ use datafusion::sql::sqlparser::{
     tokenizer::{Location, Token, Tokenizer},
 };
 use postgres_protocol::escape::escape_identifier;
+use tokio::sync::Notify;
 
 use crate::{
     describe::{DescribedSource, Relation},
@@ -175,21 +179,24 @@ fn can_be_split(relation: &Relation) -> bool {
 pub(crate) struct TaskQueue {
     tasks: Arc<Tasks>,
     next: Arc<AtomicUsize>,
+    emptied: Arc<Notify>,
 }
 
 impl TaskQueue {
     pub(crate) fn new(tasks: Tasks) -> Self {
-        Self {
-            tasks: Arc::new(tasks),
-            next: Arc::default(),
-        }
+        Self::new_with(Arc::new(tasks))
     }
 
     /// Returns a queue that has all tasks again.
     pub(crate) fn refilled(&self) -> Self {
+        Self::new_with(Arc::clone(&self.tasks))
+    }
+
+    fn new_with(tasks: Arc<Tasks>) -> Self {
         Self {
-            tasks: Arc::clone(&self.tasks),
+            tasks,
             next: Arc::default(),
+            emptied: Arc::default(),
         }
     }
 
@@ -202,9 +209,22 @@ impl TaskQueue {
         self.next.load(Ordering::Relaxed) >= self.tasks.count()
     }
 
+    /// Waits until every task was taken.
+    pub(crate) async fn emptied(&self) {
+        let mut emptied = pin!(self.emptied.notified());
+        // before the check, so that a notification after it is not missed
+        emptied.as_mut().enable();
+        if !self.is_empty() {
+            emptied.await;
+        }
+    }
+
     /// Returns the statement of the next task, or `None` after the last one.
     pub(crate) fn take(&self) -> Option<String> {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if index + 1 >= self.tasks.count() {
+            self.emptied.notify_waiters();
+        }
         (index < self.tasks.count()).then(|| self.tasks.sql(index))
     }
 }
@@ -260,6 +280,19 @@ mod tests {
         let sql = tasks.sql(index);
         let condition = sql.strip_prefix(r#"SELECT "id" FROM ONLY "public"."Orders" WHERE "#);
         condition.unwrap_or_else(|| panic!("{sql}")).to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_queue_is_emptied_when_its_last_task_is_taken() {
+        let queue = TaskQueue::new(plan(relation(1001), &[]));
+        let emptied = queue.emptied();
+        let mut emptied = std::pin::pin!(emptied);
+
+        queue.take().unwrap();
+        assert!(futures::poll!(emptied.as_mut()).is_pending());
+        queue.take().unwrap();
+        assert!(futures::poll!(emptied.as_mut()).is_ready());
+        assert!(futures::FutureExt::now_or_never(queue.refilled().emptied()).is_none());
     }
 
     #[test]
