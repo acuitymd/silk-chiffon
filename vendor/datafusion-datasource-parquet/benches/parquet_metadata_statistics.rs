@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+//
+// Changed for silk-chiffon, see vendor/README.md.
 
 //! Benchmarks for deriving DataFusion table statistics from Parquet metadata.
 //!

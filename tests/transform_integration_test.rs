@@ -1,10 +1,13 @@
 use arrow::array::{
     Array, ArrayRef, DictionaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
-    Int64Array, NullArray, RecordBatch, StringArray,
+    Int64Array, NullArray, RecordBatch, StringArray, StructArray,
 };
 use arrow::compute::concat_batches;
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type, Schema};
 use camino::Utf8PathBuf;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::SortingColumn;
+use parquet::file::properties::WriterProperties;
 use silk_chiffon::{Cli, Command};
 use silk_chiffon_core::{PresentationMode, QueryDialect};
 use silk_chiffon_test_support::{TestBatch, TestExtract, TestFile};
@@ -4250,4 +4253,80 @@ async fn sorting_several_sorted_parquet_files_puts_nan_last() {
     let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
     let expected = Float64Array::from(vec![1.0, 2.0, 3.0, f64::NAN]);
     assert_eq!(actual["value"].as_ref(), &expected as &dyn Array);
+}
+
+/// Writes a Parquet file with two row groups of two rows. Each one declares the sorting columns, which
+/// are indexes of leaf columns.
+fn write_sorted_row_groups(path: &Path, batch: &RecordBatch, sorting_columns: &[i32]) {
+    let sorting_columns: Vec<_> = sorting_columns
+        .iter()
+        .map(|&column_idx| SortingColumn {
+            column_idx,
+            descending: false,
+            nulls_first: false,
+        })
+        .collect();
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .set_sorting_columns(Some(sorting_columns.clone()))
+        .build();
+    let file = std::fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+    writer.write(batch).unwrap();
+    let metadata = writer.close().unwrap();
+    assert_eq!(metadata.num_row_groups(), 2);
+    for row_group in metadata.row_groups() {
+        assert_eq!(row_group.sorting_columns(), Some(&sorting_columns));
+    }
+}
+
+#[tokio::test]
+async fn sorting_a_parquet_file_does_not_rely_on_the_order_within_row_groups() {
+    let temp_dir = TempDir::new().unwrap();
+    let parquet = temp_dir.path().join("input.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let ints = |values: [i64; 4]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let nested = |name: &str| {
+        let field = Arc::new(Field::new(name, DataType::Int64, true));
+        Arc::new(StructArray::from(vec![(field, ints([1, 2, 3, 4]))])) as ArrayRef
+    };
+    // the leaf columns are x and the field of s
+    let cases = [
+        (
+            "row groups overlap",
+            ints([1, 4, 2, 3]),
+            nested("y"),
+            vec![0],
+        ),
+        (
+            "sorted by s.x, not x",
+            ints([3, 4, 1, 2]),
+            nested("x"),
+            vec![1],
+        ),
+        (
+            "sorted by s.y before x",
+            ints([3, 4, 1, 2]),
+            nested("y"),
+            vec![1, 0],
+        ),
+    ];
+    for (name, x, s, sorting_columns) in cases {
+        let batch = RecordBatch::try_from_iter([("x", x), ("s", s)]).unwrap();
+        write_sorted_row_groups(&parquet, &batch, &sorting_columns);
+
+        run_transform(TestTransformCommand {
+            from: Some(parquet.to_string_lossy().to_string()),
+            to: Some(output.to_string_lossy().to_string()),
+            sort_by: Some("x".to_owned()),
+            overwrite: true,
+            ..transform_defaults()
+        })
+        .await
+        .unwrap();
+
+        let batches = TestFile::read_arrow_auto(&output);
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(&actual["x"], &ints([1, 2, 3, 4]), "{name}");
+    }
 }
