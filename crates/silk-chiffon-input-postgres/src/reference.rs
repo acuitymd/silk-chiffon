@@ -206,6 +206,11 @@ impl PostgresReference {
                 TlsMode::VerifyCa
             }
             (Host::Tcp(_), Some(mode)) => mode,
+            // libpq checks the chain whenever it has a root certificate file and uses TLS. Through a
+            // tunnel on `localhost`, the certificate names another host, so this checks only the chain.
+            (Host::Tcp(host), None) if is_loopback(host) && root_certificate.is_some() => {
+                TlsMode::VerifyCa
+            }
             (Host::Tcp(host), None) if is_loopback(host) => TlsMode::Disable,
             (Host::Tcp(_), None) => TlsMode::VerifyFull,
         };
@@ -544,6 +549,7 @@ mod tests {
             ("[::1]", "", TlsMode::Disable),
             ("", "?host=/tmp", TlsMode::Disable),
             ("localhost", "?sslmode=verify-full", TlsMode::VerifyFull),
+            ("127.0.0.1", "?sslrootcert=/etc/ca.pem", TlsMode::VerifyCa),
             ("db.example.com", "?sslmode=require", TlsMode::Require),
             ("db.example.com", "?sslmode=disable", TlsMode::Disable),
         ] {

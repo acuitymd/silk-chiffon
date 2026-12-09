@@ -167,7 +167,7 @@ silk-chiffon transform \
 
 The other modes are `require` and `disable`. `require` encrypts the connection and does not check the certificate, but with `sslrootcert` it means `verify-ca`, as in `psql`. `prefer` and `allow` are errors, because they can fall back to an unencrypted connection.
 
-Loopback addresses use no TLS by default. Set `sslmode` for a tunnel on `localhost` to a server that requires TLS. Unix sockets never use it.
+Loopback addresses use no TLS by default, unless `sslrootcert` names a file. Then they use `verify-ca`, which suits a tunnel on `localhost` to a server whose certificate names another host. `psql` also checks the certificate chain then, but it connects without TLS to a server that has none, which is an error for silk-chiffon. Set `sslmode` for anything else. Unix sockets never use TLS.
 
 silk-chiffon rejects some certificates that `psql` accepts:
 

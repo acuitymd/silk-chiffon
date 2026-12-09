@@ -287,11 +287,11 @@ mod tests {
     async fn verify_ca_checks_only_the_authority() {
         let trusted = certificate("ca.pem");
         let other = certificate("other-ca.pem");
-        // `require` with a root certificate means `verify-ca`
-        for mode in ["verify-ca", "require"] {
-            let parameters = format!("?sslmode={mode}&sslrootcert={trusted}");
+        // with a root certificate, `require` means `verify-ca`, and so does no mode on a loopback address
+        for mode in ["sslmode=verify-ca&", "sslmode=require&", ""] {
+            let parameters = format!("?{mode}sslrootcert={trusted}");
             assert_encrypted("127.0.0.1", &parameters).await;
-            let parameters = format!("?sslmode={mode}&sslrootcert={other}");
+            let parameters = format!("?{mode}sslrootcert={other}");
             assert_rejected("127.0.0.1", &parameters, "UnknownIssuer").await;
         }
     }
