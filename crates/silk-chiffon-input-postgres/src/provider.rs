@@ -499,11 +499,7 @@ mod tests {
         ("\"char\" 'x'", "x"),
         ("ROW(1, 'a b', NULL)", "(1,\"a b\",)"),
         ("ARRAY[point '(1,2.5)', NULL]", "{\"(1,2.5)\",NULL}"),
-    ];
-
-    /// The same for the types of addresses. For a single address, the cast of an `inet` adds a prefix that
-    /// `psql` does not show, but the cast of an array does not.
-    const NETWORK_CASTS: &[(&str, &str)] = &[
+        // the cast of a single address adds a prefix that `psql` does not show, except in an array
         ("inet '192.168.0.1'", "192.168.0.1/32"),
         ("inet '192.168.0.1/24'", "192.168.0.1/24"),
         ("inet '::ffff:1.2.3.4'", "::ffff:1.2.3.4/128"),
@@ -516,7 +512,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn the_cast_in_the_error_of_an_unsupported_type_returns_its_text() {
-        for (value, expected) in CASTS.iter().chain(NETWORK_CASTS) {
+        for (value, expected) in CASTS {
             let query = format!("SELECT {value} AS value");
             let error = message(open("", Some(&query)).await.expect_err(value));
             let (_, cast) = error.rsplit_once("for example ").expect(value);

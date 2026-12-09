@@ -587,17 +587,12 @@ mod tests {
             ("NULL::other_types.place[]", "other_types._place"),
             ("NULL::other_types.hstore", "other_types.hstore"),
             ("NULL::other_types.hstore[]", "other_types._hstore"),
+            ("NULL::other_types.citext", "other_types.citext"),
+            ("NULL::other_types.citext[]", "other_types._citext"),
             // pseudo-types, which only a query can return
             ("ROW(1, 'a')", "record"),
             ("ARRAY[ROW(1, 'a')]", "_record"),
             ("pg_sleep(0)", "void"),
-        ] {
-            assert_unsupported(&session, value, type_name).await;
-        }
-
-        for (value, type_name) in [
-            ("NULL::other_types.citext", "other_types.citext"),
-            ("NULL::other_types.citext[]", "other_types._citext"),
         ] {
             assert_unsupported(&session, value, type_name).await;
         }
