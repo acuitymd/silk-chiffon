@@ -22,20 +22,33 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 #[error("interrupted by {name}")]
 pub struct Interrupted {
     name: &'static str,
-    exit_code: u8,
+    #[cfg(unix)]
+    number: libc::c_int,
 }
 
 impl Interrupted {
     #[cfg(unix)]
     fn new(name: &'static str, number: libc::c_int) -> Self {
-        // what a shell reports for a command that a signal ended
-        let exit_code = u8::try_from(128 + number).expect("SIGINT and SIGTERM are below 128");
-        Self { name, exit_code }
+        Self { name, number }
     }
 
-    /// 128 plus the number of the signal.
-    pub fn exit_code(self) -> u8 {
-        self.exit_code
+    /// Ends the process with the signal, as the signal's default action would have. A shell stops a
+    /// script only when the command it waited for died of SIGINT, and not when it exited with 130.
+    #[cfg(unix)]
+    pub fn raise(self) -> ! {
+        // SAFETY: restoring the default action and raising the signal touch no memory of ours
+        unsafe {
+            libc::signal(self.number, libc::SIG_DFL);
+            libc::raise(self.number);
+        }
+        // what a shell reports for a command that a signal ended, in case the signal did not
+        std::process::exit(128 + self.number)
+    }
+
+    /// Nothing listens for signals here, so nothing makes an `Interrupted`.
+    #[cfg(not(unix))]
+    pub fn raise(self) -> ! {
+        unreachable!("only Unix listens for signals")
     }
 }
 
@@ -68,7 +81,7 @@ impl Interrupt {
                 "Error: interrupted again by {}, so the unfinished outputs were not removed",
                 second.name
             );
-            std::process::exit(second.exit_code().into());
+            second.raise();
         });
         Ok((interrupt, AbortOnDropHandle::new(task)))
     }

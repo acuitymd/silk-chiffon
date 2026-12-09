@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread::sleep,
@@ -81,7 +82,7 @@ fn input(directory: &TempDir) -> std::path::PathBuf {
 fn a_signal_removes_the_unfinished_output() {
     let inputs = TempDir::new().unwrap();
     let input = input(&inputs);
-    for (signal, name, code) in [(Signal::INT, "SIGINT", 130), (Signal::TERM, "SIGTERM", 143)] {
+    for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
         let outputs = TempDir::new().unwrap();
         let mut child = start(&input, &outputs.path().join("output.arrow"), false);
         wait_for_staging_file(outputs.path(), &mut child);
@@ -89,7 +90,8 @@ fn a_signal_removes_the_unfinished_output() {
         send(&child, signal);
         let (status, stderr) = finish(child);
 
-        assert_eq!(status.code(), Some(code), "{name}: {stderr}");
+        // ended by the signal itself, so that a shell running it stops its script
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{name}: {stderr}");
         assert!(
             stderr.contains(&format!("interrupted by {name}")),
             "{stderr}"
@@ -114,5 +116,5 @@ fn an_ignored_sigint_stays_ignored() {
     send(&child, Signal::TERM);
     let (status, stderr) = finish(child);
 
-    assert_eq!(status.code(), Some(143), "{stderr}");
+    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{stderr}");
 }

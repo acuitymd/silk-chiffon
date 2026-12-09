@@ -12,12 +12,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     eprintln!("Error: {error:?}");
-    let interrupted = error
+    if let Some(&interrupted) = error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<Interrupted>());
-    interrupted.map_or(ExitCode::FAILURE, |interrupted| {
-        ExitCode::from(interrupted.exit_code())
-    })
+        .find_map(|cause| cause.downcast_ref::<Interrupted>())
+    {
+        interrupted.raise();
+    }
+    ExitCode::FAILURE
 }
 
 fn run() -> Result<()> {
