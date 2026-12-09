@@ -126,11 +126,9 @@ impl Session {
                 error = reason;
             }
         }
-        if is_cut_off(&error) {
-            // such as when the server ends the session while it waits for the client to read rows
-            return Err(anyhow::Error::new(error).context(
-                "the connection closed in the middle of a message from Postgres, so the server could not send its reason",
-            ));
+        // such as when the server ends the session while it waits for the client to read rows
+        if let Some(reason) = cut_off(&error) {
+            return Err(anyhow::Error::new(error).context(reason));
         }
         Err(error.into())
     }
@@ -182,12 +180,22 @@ impl Session {
 
 type ConnectionTask = JoinHandle<Result<(), tokio_postgres::Error>>;
 
-/// Returns whether the connection closed before the end of a message, which tokio-util reports only in
-/// these words.
-fn is_cut_off(error: &tokio_postgres::Error) -> bool {
-    std::error::Error::source(error)
-        .and_then(|source| source.downcast_ref::<std::io::Error>())
-        .is_some_and(|error| error.to_string() == "bytes remaining on stream")
+/// Says why the server sent no reason when the connection closed before the end of a message, which
+/// tokio-util reports only in these words, or before the closing message of TLS, which rustls reports as
+/// `UnexpectedEof`. Without that message, TLS cannot tell where Postgres stopped.
+fn cut_off(error: &tokio_postgres::Error) -> Option<&'static str> {
+    let error = std::error::Error::source(error)?.downcast_ref::<std::io::Error>()?;
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        Some(
+            "the TLS connection closed without its closing message, so the server could not send its reason",
+        )
+    } else if error.to_string() == "bytes remaining on stream" {
+        Some(
+            "the connection closed in the middle of a message from Postgres, so the server could not send its reason",
+        )
+    } else {
+        None
+    }
 }
 
 /// Tries each address of the host until a server answers, and returns the `server_encoding` that it

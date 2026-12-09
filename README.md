@@ -385,7 +385,7 @@ The transaction can stay open until the command ends, which includes sorting and
 
 - `VACUUM` cannot remove rows in this database that other sessions delete or update.
 - `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and `VACUUM FULL` wait if the command reads their table. New queries on the table then wait behind them.
-- A standby can cancel the read so that it can apply changes from the primary. `max_standby_streaming_delay` limits how long it waits. The error can then say only that the connection closed in the middle of a message from Postgres, because the standby ends the session while it sends rows.
+- A standby can cancel the read so that it can apply changes from the primary. `max_standby_streaming_delay` limits how long it waits. The standby ends the session while it sends rows, so the error can say only that the connection closed in the middle of a message from Postgres, or, over TLS, that the connection closed without its closing message.
 
 #### Failures
 

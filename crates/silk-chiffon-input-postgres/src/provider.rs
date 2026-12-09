@@ -2318,6 +2318,42 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_tls_session_that_ends_while_it_sends_rows_says_why_it_sent_no_reason() {
+        let query = Some("SELECT id FROM generate_series(1, 10000000) AS id");
+        let options = "?sslmode=require&options=-c%20application_name%3Dended_tls_session";
+        let table = open_reference(reference("postgres", "127.0.0.1", options, query))
+            .await
+            .unwrap();
+        let context = SessionContext::new();
+        let data = plan(&context, table, "SELECT * FROM data").await.unwrap();
+        let mut batches = data.execute_stream().await.unwrap();
+        batches.next().await.unwrap().unwrap();
+        // While nothing reads the rows, the server waits to send more, so it cannot send an error or end
+        // TLS when it ends the session, as a standby does to apply changes from the primary.
+        sleep(Duration::from_secs(1)).await;
+        let terminate = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+            WHERE application_name = 'ended_tls_session'";
+        connect("postgres")
+            .await
+            .execute(terminate, &[])
+            .await
+            .unwrap();
+
+        let error = loop {
+            match batches
+                .next()
+                .await
+                .expect("the read ended without an error")
+            {
+                Ok(_) => {}
+                Err(error) => break message(error),
+            }
+        };
+        assert!(error.contains("without its closing message"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
     async fn a_session_that_times_out_after_its_copy_says_so() {
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let query = Some("SELECT id FROM generate_series(1, 3) AS id");
