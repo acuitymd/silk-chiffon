@@ -5347,6 +5347,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook-registry",
  "silk-chiffon-core",
  "silk-chiffon-format-arrow",
  "silk-chiffon-format-parquet",

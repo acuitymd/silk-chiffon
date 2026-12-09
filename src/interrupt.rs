@@ -76,12 +76,10 @@ impl Interrupt {
                 .set(first)
                 .expect("only the listener sets the signal");
             listener.received.cancel();
-            let second = signals.next().await;
-            eprintln!(
-                "Error: interrupted again by {}, so the unfinished outputs were not removed",
-                second.name
-            );
-            second.raise();
+            // the signal handler ends the process at a second signal, for as long as `signals`
+            // lives
+            pending::<()>().await;
+            drop(signals);
         });
         Ok((interrupt, AbortOnDropHandle::new(task)))
     }
@@ -141,8 +139,16 @@ use unix::Signals;
 
 #[cfg(unix)]
 mod unix {
-    use std::{future::pending, io, ptr};
+    use std::{
+        future::pending,
+        io, ptr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
+    use signal_hook_registry::SigId;
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
     use super::Interrupted;
@@ -151,13 +157,27 @@ mod unix {
     pub(super) struct Signals {
         interrupt: Option<Signal>,
         terminate: Option<Signal>,
+        /// The actions that end the process at the second signal, removed on drop.
+        second: Vec<SigId>,
     }
 
     impl Signals {
         pub(super) fn listen() -> io::Result<Self> {
+            let received = Arc::new(AtomicUsize::new(0));
+            let mut second = Vec::new();
+            let mut listen = |number, kind| {
+                if is_ignored(number) {
+                    return Ok(None);
+                }
+                second.push(end_at_second(number, Arc::clone(&received))?);
+                signal(kind).map(Some)
+            };
+            let interrupt = listen(libc::SIGINT, SignalKind::interrupt())?;
+            let terminate = listen(libc::SIGTERM, SignalKind::terminate())?;
             Ok(Self {
-                interrupt: listen(libc::SIGINT, SignalKind::interrupt())?,
-                terminate: listen(libc::SIGTERM, SignalKind::terminate())?,
+                interrupt,
+                terminate,
+                second,
             })
         }
 
@@ -177,15 +197,39 @@ mod unix {
         }
     }
 
-    /// Returns `None` for a signal that the process ignores, as a command that a shell script runs
-    /// in the background ignores SIGINT.
-    fn listen(number: libc::c_int, kind: SignalKind) -> io::Result<Option<Signal>> {
-        if is_ignored(number) {
-            return Ok(None);
+    impl Drop for Signals {
+        fn drop(&mut self) {
+            for id in self.second.drain(..) {
+                signal_hook_registry::unregister(id);
+            }
         }
-        signal(kind).map(Some)
     }
 
+    /// Ends the process at the second SIGINT or SIGTERM that `received` counts. This runs in the
+    /// signal handler, which sees every signal, while tokio merges the signals that arrive before
+    /// the listener runs again into one.
+    fn end_at_second(number: libc::c_int, received: Arc<AtomicUsize>) -> io::Result<SigId> {
+        let message: &'static [u8] = if number == libc::SIGINT {
+            b"Error: interrupted again by SIGINT, so the unfinished outputs were not removed\n"
+        } else {
+            b"Error: interrupted again by SIGTERM, so the unfinished outputs were not removed\n"
+        };
+        let action = move || {
+            if received.fetch_add(1, Ordering::SeqCst) > 0 {
+                // SAFETY: write, signal and raise are async-signal-safe, and the message is static
+                unsafe {
+                    libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
+                    libc::signal(number, libc::SIG_DFL);
+                    libc::raise(number);
+                }
+            }
+        };
+        // SAFETY: the action calls only async-signal-safe functions and does not allocate
+        unsafe { signal_hook_registry::register(number, action) }
+    }
+
+    /// Whether the process ignores the signal, as a command that a shell script runs in the
+    /// background ignores SIGINT. A handler would replace that.
     fn is_ignored(number: libc::c_int) -> bool {
         // SAFETY: a zeroed `sigaction` is a valid value, and with a null new action the call only
         // writes the current action into it

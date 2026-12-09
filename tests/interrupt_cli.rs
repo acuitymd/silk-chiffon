@@ -121,3 +121,20 @@ fn an_ignored_sigint_stays_ignored() {
     let left: Vec<_> = fs::read_dir(outputs.path()).unwrap().collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+#[test]
+fn a_second_signal_ends_the_transform_at_once() {
+    let inputs = TempDir::new().unwrap();
+    let input = input(&inputs);
+    let outputs = TempDir::new().unwrap();
+    let mut child = start(&input, &outputs.path().join("output.arrow"), false);
+    wait_for_staging_file(outputs.path(), &mut child);
+
+    // back to back, so that nothing in the transform runs between them
+    send(&child, Signal::INT);
+    send(&child, Signal::INT);
+    let (status, stderr) = finish(child);
+
+    assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{stderr}");
+    assert!(stderr.contains("interrupted again by SIGINT"), "{stderr}");
+}
