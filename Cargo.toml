@@ -32,7 +32,7 @@ glob = "^0.3.4"
 humantime = "^2.4.0"
 object_store = { version = "^0.14.2", default-features = false }
 parking_lot = "^0.13.0"
-serde_json = "^1.0.154"
+serde_json = "^1.0.157"
 thiserror = "^2.0.21"
 tokio-util = { version = "^0.7.20", features = ["rt"] }
 url = "^2.5.9"
@@ -68,7 +68,7 @@ lru = "^0.19.2"
 mimalloc = "^0.1.52"
 owo-colors = "^4.4.2"
 percent-encoding = "^2.3.2"
-serde = { version = "^1.0.229", features = ["derive"] }
+serde = { version = "^1.0.230", features = ["derive"] }
 serde_json.workspace = true
 silk-chiffon-core = { path = "crates/silk-chiffon-core" }
 silk-chiffon-format-arrow = { path = "crates/silk-chiffon-format-arrow" }
@@ -79,7 +79,7 @@ silk-chiffon-input-postgres = { path = "crates/silk-chiffon-input-postgres", opt
 silk-chiffon-inspection-output = { path = "crates/silk-chiffon-inspection-output" }
 silk-chiffon-storage = { path = "crates/silk-chiffon-storage", default-features = false }
 strum_macros = "^0.28.0"
-sysinfo = "^0.40.4"
+sysinfo = "^0.40.5"
 tabled = { version = "^0.22.0", features = ["ansi"] }
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["rt-multi-thread", "macros", "io-util", "fs", "sync", "signal"] }
@@ -114,7 +114,7 @@ async-trait.workspace = true
 axum = "^0.8.9"
 bytes = "^1.12.2"
 criterion = { version = "^0.8.2", features = ["html_reports"] }
-http = "^1.5.0"
+http = "^1.6.0"
 humantime.workspace = true
 md-5 = "^0.11.0"
 object_store.workspace = true

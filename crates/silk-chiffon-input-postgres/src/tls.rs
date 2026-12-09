@@ -17,11 +17,12 @@ use rustls::{
     server::ParsedCertificate,
 };
 use rustls_platform_verifier::Verifier;
-use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_postgres_rustls_improved::MakeRustlsConnect;
 
 use crate::reference::{TlsMode, TlsSettings};
 
-pub(crate) fn connector(settings: &TlsSettings) -> Result<MakeRustlsConnect> {
+/// Returns `None` if the connection does not use TLS.
+pub(crate) fn connector(settings: &TlsSettings) -> Result<Option<MakeRustlsConnect>> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let roots = match &settings.root_certificate {
         Some(path) if settings.mode != TlsMode::Disable => Some(
@@ -37,8 +38,7 @@ pub(crate) fn connector(settings: &TlsSettings) -> Result<MakeRustlsConnect> {
         })
     };
     let verifier: Arc<dyn ServerCertVerifier> = match (settings.mode, roots) {
-        // tokio-postgres does not use the connector in this mode, so it trusts no certificate
-        (TlsMode::Disable, _) => any_name(Some(RootCertStore::empty())),
+        (TlsMode::Disable, _) => return Ok(None),
         (TlsMode::Require, roots) => any_name(roots),
         (TlsMode::VerifyCa, Some(roots)) => any_name(Some(roots)),
         // as in libpq, because the system trusts authorities that give anyone a certificate
@@ -54,7 +54,7 @@ pub(crate) fn connector(settings: &TlsSettings) -> Result<MakeRustlsConnect> {
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
+    Ok(Some(MakeRustlsConnect::new(config)))
 }
 
 fn read_roots(path: &Path) -> Result<RootCertStore> {

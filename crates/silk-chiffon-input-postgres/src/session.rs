@@ -5,9 +5,12 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{Context, Result, anyhow};
 use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
 use tokio_postgres::{
-    Client, Config, Connection, Socket, config::SslMode, error::SqlState, tls::MakeTlsConnect,
+    Client, Config, NoTls, Socket,
+    config::SslMode,
+    error::SqlState,
+    tls::{MakeTlsConnect, TlsConnect},
 };
-use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_postgres_rustls_improved::MakeRustlsConnect;
 
 use crate::{
     limit::CountedConnection,
@@ -35,9 +38,9 @@ pub(crate) struct Session {
     pub(crate) client: Client,
     /// Returns the reason when the server or the network closes the connection. `None` after `run`
     /// reported it.
-    connection: Mutex<Option<JoinHandle<Result<(), tokio_postgres::Error>>>>,
+    connection: Mutex<Option<ConnectionTask>>,
     /// A cancel request needs this, because it opens its own connection.
-    tls: MakeRustlsConnect,
+    tls: Option<MakeRustlsConnect>,
     enable_row_security: bool,
 }
 
@@ -54,14 +57,12 @@ impl Session {
         counted: CountedConnection,
     ) -> Result<Self> {
         let tls = tls::connector(&reference.tls)?;
-        let (client, connection) = connect(reference, password, &tls)
-            .await
-            .context("cannot connect to Postgres")?;
-        let connection = tokio::spawn(async move {
-            let result = connection.await;
-            drop(counted);
-            result
-        });
+        // the connector rejects the empty host name that tokio-postgres passes for a Unix socket
+        let (client, connection) = match &tls {
+            Some(tls) => connect(reference, password, tls, counted).await,
+            None => connect(reference, password, &NoTls, counted).await,
+        }
+        .context("cannot connect to Postgres")?;
 
         let session = Self {
             client,
@@ -116,7 +117,12 @@ impl Session {
     pub(crate) fn cancel(&self) {
         let token = self.client.cancel_token();
         let tls = self.tls.clone();
-        tokio::spawn(async move { token.cancel_query(tls).await });
+        tokio::spawn(async move {
+            match tls {
+                Some(tls) => token.cancel_query(tls).await,
+                None => token.cancel_query(NoTls).await,
+            }
+        });
     }
 
     /// Closes the connection, and waits until it no longer counts.
@@ -149,14 +155,19 @@ impl Session {
     }
 }
 
-type TlsStream = <MakeRustlsConnect as MakeTlsConnect<Socket>>::Stream;
+type ConnectionTask = JoinHandle<Result<(), tokio_postgres::Error>>;
 
 /// Tries each address of the host until a server answers.
-async fn connect(
+async fn connect<T>(
     reference: &PostgresReference,
     password: Option<&[u8]>,
-    tls: &MakeRustlsConnect,
-) -> Result<(Client, Connection<Socket, TlsStream>)> {
+    tls: &T,
+    counted: CountedConnection,
+) -> Result<(Client, ConnectionTask)>
+where
+    T: MakeTlsConnect<Socket, Stream: Send + 'static> + Clone,
+    T::TlsConnect: TlsConnect<Socket, Future: Send> + Send,
+{
     let mut config = Config::new();
     config
         .port(reference.port)
@@ -205,7 +216,13 @@ async fn connect(
             _ => break,
         }
     }
-    result
+    let (client, connection) = result?;
+    let connection = tokio::spawn(async move {
+        let result = connection.await;
+        drop(counted);
+        result
+    });
+    Ok((client, connection))
 }
 
 /// Returns the code of an error that the server sent.
