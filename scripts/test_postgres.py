@@ -159,8 +159,9 @@ def main() -> None:
     parser.add_argument("filters", nargs="*", help="run only tests with one of these in their names")
     arguments = parser.parse_args()
 
-    # without a handler, SIGTERM would end the script before it removes the container
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    # without a handler, these would end the script before it removes the container
+    for ending in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(ending, lambda *_: sys.exit(1))
 
     versions = arguments.version or ["14", "19"]
     failed = [version for version in versions if not run_tests(version, arguments.filters)]

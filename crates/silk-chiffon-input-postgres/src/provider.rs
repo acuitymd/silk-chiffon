@@ -139,10 +139,9 @@ impl TableProvider for PostgresTable {
             .min(self.snapshot.limit.max())
             .min(state.config().target_partitions());
         let session = self.session(&tasks).await.map_err(external_error)?;
-        if partitions > 1 {
-            // the other partitions connect when the first session can already be reading
-            self.snapshot.export().await.map_err(external_error)?;
-        }
+        // The other partitions, and later rounds of a recursive query, can connect when the first session is
+        // already reading or its COPY was canceled.
+        self.snapshot.export().await.map_err(external_error)?;
         let types = columns
             .iter()
             .map(|index| self.source.types[*index].clone());
@@ -194,7 +193,9 @@ mod tests {
         common::DataFusionError,
         datasource::MemTable,
         execution::{SendableRecordBatchStream, runtime_env::RuntimeEnvBuilder},
-        physical_plan::{ExecutionPlanProperties, displayable, execute_stream},
+        physical_plan::{
+            ExecutionPlanProperties, displayable, execute_stream, execution_plan::reset_plan_states,
+        },
         prelude::{DataFrame, SessionConfig, SessionContext},
     };
     use futures::{StreamExt, TryStreamExt};
@@ -1232,28 +1233,93 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_partition_can_connect_after_the_first_one_and_the_table_are_gone() {
-        for (schema, first_task_starts, first_id) in
-            [("first_unused", false, 1), ("first_stopped", true, 1001)]
-        {
-            let admin = create_schema(schema).await;
-            admin.batch_execute(THREE_TASKS).await.unwrap();
-            let table = open_orders(schema, &limit(4)).await;
-            let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
-            let mut first = plan.execute(0, context.task_ctx()).unwrap();
-            let mut others =
-                [1, 2].map(|partition| plan.execute(partition, context.task_ctx()).unwrap());
-            if first_task_starts {
-                next_batch(&mut first).await.unwrap();
-            }
-            drop((plan, context, first));
-            wait_until(&admin, &format!("NOT {}", is_active(schema))).await;
+        let admin = create_schema("first_unused").await;
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+        let table = open_orders("first_unused", &limit(4)).await;
+        let (plan, context) = plan_all(table, partitions(8)).await;
+        let first = plan.execute(0, context.task_ctx()).unwrap();
+        let mut others =
+            [1, 2].map(|partition| plan.execute(partition, context.task_ctx()).unwrap());
+        drop((plan, context, first));
 
-            let changes = "UPDATE orders SET note = 'changed', id = -id";
-            admin.batch_execute(changes).await.unwrap();
-            let mut batches = Vec::new();
-            finish(&mut others, &mut batches).await;
-            let expected = (first_id..=2500).collect::<Vec<_>>();
-            assert!(sorted_ids(&batches) == expected, "{schema}");
+        let changes = "UPDATE orders SET note = 'changed', id = -id";
+        admin.batch_execute(changes).await.unwrap();
+        let mut batches = Vec::new();
+        finish(&mut others, &mut batches).await;
+        assert!(sorted_ids(&batches) == (1..=2500).collect::<Vec<_>>());
+    }
+
+    /// Starts to read the first task of the `orders` of `schema`, and stops while its COPY is running.
+    ///
+    /// The COPY waits for a lock that `admin` has, so the cancel request always reaches it. Returns when
+    /// the transaction of the first session has failed, and the lock is free again.
+    async fn stop_the_first_copy(
+        admin: &Client,
+        schema: &str,
+        lock: i32,
+    ) -> (Arc<dyn ExecutionPlan>, SessionContext) {
+        admin.batch_execute(THREE_TASKS).await.unwrap();
+        let sql = format!(
+            "
+            CREATE POLICY waits ON orders USING (
+                CASE WHEN id = 900 THEN pg_advisory_xact_lock_shared({lock}) IS NOT NULL ELSE true END
+            );
+            ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+            CREATE ROLE {schema}_reader LOGIN PASSWORD 'postgres';
+            GRANT USAGE ON SCHEMA {schema} TO {schema}_reader;
+            GRANT SELECT ON orders TO {schema}_reader;
+            SELECT pg_advisory_lock({lock});
+            "
+        );
+        admin.batch_execute(&sql).await.unwrap();
+
+        let suffix = format!("/{schema}/orders?options=-c%20application_name%3D{schema}");
+        let reference = reference(&format!("{schema}_reader"), "127.0.0.1", &suffix, None);
+        let password = Some(PASSWORD.to_vec());
+        let table = PostgresTable::open(reference, password, true, limit(4))
+            .await
+            .unwrap();
+        let (plan, context) = plan_all(table, partitions(8).with_batch_size(100)).await;
+        let mut first = plan.execute(0, context.task_ctx()).unwrap();
+        next_batch(&mut first).await.unwrap();
+        drop(first);
+        let failed = format!(
+            "EXISTS (
+                SELECT FROM pg_stat_activity
+                WHERE application_name = '{schema}' AND state = 'idle in transaction (aborted)'
+            )"
+        );
+        wait_until(admin, &failed).await;
+        let unlock = format!("SELECT pg_advisory_unlock({lock})");
+        admin.batch_execute(&unlock).await.unwrap();
+        (plan, context)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_partition_can_connect_after_the_copy_of_the_first_one_was_canceled() {
+        let admin = create_schema("first_stopped").await;
+        let (plan, context) = stop_the_first_copy(&admin, "first_stopped", 1).await;
+        let mut others =
+            [1, 2].map(|partition| plan.execute(partition, context.task_ctx()).unwrap());
+        let mut batches = Vec::new();
+        finish(&mut others, &mut batches).await;
+        assert!(sorted_ids(&batches) == (1001..=2500).collect::<Vec<_>>());
+    }
+
+    /// DataFusion does this in a recursive query with a `LIMIT` on the table.
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_plan_can_read_again_after_its_copy_was_canceled() {
+        let admin = create_schema("read_again").await;
+        let (plan, context) = stop_the_first_copy(&admin, "read_again", 2).await;
+        let changes = "UPDATE orders SET note = 'changed', id = -id";
+        admin.batch_execute(changes).await.unwrap();
+
+        // the second read gets back the session that the first one opened
+        for _ in 0..2 {
+            let plan = reset_plan_states(Arc::clone(&plan)).unwrap();
+            assert_all_orders(&collect(plan, &context).await);
         }
     }
 

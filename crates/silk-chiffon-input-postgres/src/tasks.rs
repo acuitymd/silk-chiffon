@@ -5,6 +5,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use datafusion::sql::sqlparser::{
+    dialect::PostgreSqlDialect,
+    tokenizer::{Location, Token, Tokenizer},
+};
 use postgres_protocol::escape::escape_identifier;
 
 use crate::{
@@ -72,9 +76,7 @@ impl Tasks {
                 }
             }
             Source::Query(query) => {
-                // a statement can end in a semicolon, but not inside COPY (...)
-                let query =
-                    query.trim_end_matches(|end: char| end == ';' || end.is_ascii_whitespace());
+                let query = without_semicolon(query);
                 Self::Whole(if needs_all_columns {
                     query.to_owned()
                 } else {
@@ -123,6 +125,33 @@ impl Tasks {
             }
         }
     }
+}
+
+/// Returns a statement without the semicolon at its end, and without what follows it.
+///
+/// Postgres accepts the semicolon everywhere except inside COPY (...).
+fn without_semicolon(query: &str) -> &str {
+    let query = query.trim_end_matches(|end: char| end == ';' || end.is_ascii_whitespace());
+    // Only a comment can follow the semicolon here, because the server accepted the query as one statement.
+    // If the tokenizer fails, the server gets the text as it is.
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, query)
+        .tokenize_with_location()
+        .unwrap_or_default();
+    let semicolon = tokens.iter().find(|token| token.token == Token::SemiColon);
+    semicolon.map_or(query, |token| {
+        &query[..byte_offset(query, token.span.start)]
+    })
+}
+
+/// Lines and columns start at 1, and a column is a character.
+fn byte_offset(text: &str, location: Location) -> usize {
+    let lines = text.split_inclusive('\n');
+    let before = lines.zip(1..location.line).map(|(line, _)| line.len());
+    let line = before.sum::<usize>();
+    let characters = text[line..].chars().zip(1..location.column);
+    line + characters
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>()
 }
 
 fn with_conditions(select: &str, conditions: &[String]) -> String {
@@ -312,6 +341,27 @@ mod tests {
         };
         let sql = format!(r#"SELECT "id" FROM "public"."Orders" WHERE {both}"#);
         assert_eq!(plan(partitioned, &conditions).sql(0), sql);
+    }
+
+    #[test]
+    fn a_comment_can_follow_the_semicolon_of_a_query() {
+        for (query, expected) in [
+            ("SELECT 1 AS id;", "SELECT 1 AS id"),
+            ("SELECT 1 AS id; -- the end;", "SELECT 1 AS id"),
+            ("SELECT 1 AS id\n ; /* the\nend */ ;\n", "SELECT 1 AS id\n "),
+            (
+                "SELECT 'é; -- text',\n 'é' AS e; -- é",
+                "SELECT 'é; -- text',\n 'é' AS e",
+            ),
+            (
+                "SELECT $$; -- text$$ -- the end;",
+                "SELECT $$; -- text$$ -- the end",
+            ),
+        ] {
+            let source = Source::Query(query.to_owned());
+            let tasks = Tasks::plan(&source, &described(None), &[0, 1, 2], &[]);
+            assert_eq!(tasks.sql(0), expected);
+        }
     }
 
     #[test]

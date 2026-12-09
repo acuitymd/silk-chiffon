@@ -39,8 +39,8 @@ const CHANGED_SINCE_SNAPSHOT_SQL: &str = "
 /// Returns one row about the relation whose quoted name is `$1`.
 ///
 /// A column with `attnotnull` can still return nulls. Postgres does not check the rows of a foreign
-/// table, the children of a table can allow nulls, and a `NOT VALID` constraint does not apply to
-/// rows that existed before it.
+/// table, which can be a partition, the children of a table can allow nulls, and a `NOT VALID`
+/// constraint does not apply to rows that existed before it.
 ///
 /// `bytewise_columns` are the ones with a deterministic collation, in which only texts with the same
 /// bytes are equal. Postgres 12 added other collations, and the column of `pg_collation` that tells them
@@ -182,6 +182,7 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
     let row = client.query_one(RELATION_SQL, &[&name]).await?;
 
     let non_null_columns = row.get::<_, Vec<i16>>("non_null_columns");
+    let stores_rows = row.get::<_, bool>("stores_rows");
     let bytewise_columns = row.get::<_, Vec<i16>>("bytewise_columns");
     let bytewise_text = statement.columns().iter().map(|column| {
         // Postgres ignores the trailing spaces of a `char(n)`, and shortens a literal for a `name`
@@ -193,7 +194,7 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
     let schema = arrow_schema(statement.columns(), |column| {
         column
             .column_id()
-            .is_none_or(|id| !non_null_columns.contains(&id))
+            .is_none_or(|id| !stores_rows || !non_null_columns.contains(&id))
     });
     Ok(DescribedSource {
         schema,
@@ -204,7 +205,7 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
             pages: usize::try_from(row.get::<_, i64>("pages"))?,
             can_select_table: row.get("can_select_table"),
             has_children: row.get("relhassubclass"),
-            stores_rows: row.get("stores_rows"),
+            stores_rows,
             server_version: row.get("server_version"),
         }),
     })
@@ -344,6 +345,9 @@ mod tests {
             CREATE SERVER nullability FOREIGN DATA WRAPPER file_fdw;
             CREATE FOREIGN TABLE remote (id int NOT NULL) SERVER nullability
                 OPTIONS (filename '/dev/null');
+            CREATE TABLE partly_remote (id int NOT NULL) PARTITION BY RANGE (id);
+            CREATE FOREIGN TABLE remote_partition PARTITION OF partly_remote DEFAULT
+                SERVER nullability OPTIONS (filename '/dev/null');
 
             CREATE TABLE unchecked (id int);
             INSERT INTO unchecked VALUES (NULL);
@@ -357,7 +361,7 @@ mod tests {
         }
 
         assert!(!partitioned.schema.field(0).is_nullable());
-        for table in ["parent", "remote", "unchecked"] {
+        for table in ["parent", "remote", "partly_remote", "unchecked"] {
             let described = describe_table("nullability", table).await.unwrap();
             assert!(described.schema.field(0).is_nullable(), "{table}");
         }

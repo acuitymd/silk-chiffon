@@ -1,6 +1,9 @@
 //! The DataFusion plan that reads a Postgres source.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use anyhow::Result;
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
@@ -32,10 +35,17 @@ use crate::{
 /// The builders can hold twice as much, because they double their buffers.
 pub(crate) const BATCH_BYTES: usize = 4 << 20;
 
+/// The session of the first partition, while no stream reads with it.
+///
+/// A stream takes it, and puts it back after its last COPY. A stream that is dropped earlier cancels its
+/// COPY and does not put the session back. If the cancel request arrives in time, the transaction fails. If
+/// it arrives late, it could stop the next COPY.
+type IdleSession = Arc<Mutex<Option<Arc<Session>>>>;
+
 pub(crate) struct PostgresReadExec {
-    /// The session of the first partition.
-    session: Arc<Session>,
-    /// Opens the sessions of the other partitions when they start.
+    idle_session: IdleSession,
+    /// Opens the sessions of the other partitions when they start, and a new one for the first partition
+    /// if a stream lost the one before.
     snapshot: Arc<SourceSnapshot>,
     queue: TaskQueue,
     /// The Postgres type of each column.
@@ -48,8 +58,8 @@ pub(crate) struct PostgresReadExec {
 impl PostgresReadExec {
     /// Creates a plan whose partitions share `tasks`.
     ///
-    /// The first partition reads with `session`. If there are others, `snapshot` was exported. The tasks
-    /// return columns of `types`, and `schema` has their Arrow fields.
+    /// The first partition reads with `session`. `snapshot` was exported. The tasks return columns of
+    /// `types`, and `schema` has their Arrow fields.
     pub(crate) fn new(
         session: Arc<Session>,
         snapshot: Arc<SourceSnapshot>,
@@ -60,7 +70,7 @@ impl PostgresReadExec {
         filters: usize,
     ) -> Self {
         Self {
-            session,
+            idle_session: Arc::new(Mutex::new(Some(session))),
             snapshot,
             queue: TaskQueue::new(tasks),
             types,
@@ -108,7 +118,7 @@ impl ExecutionPlan for PostgresReadExec {
     /// queue of the round before, which is empty, the plan would return no rows and no error.
     fn reset_state(self: Arc<Self>) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
-            session: Arc::clone(&self.session),
+            idle_session: Arc::clone(&self.idle_session),
             snapshot: Arc::clone(&self.snapshot),
             queue: self.queue.refilled(),
             types: Arc::clone(&self.types),
@@ -126,15 +136,24 @@ impl ExecutionPlan for PostgresReadExec {
             rows: context.session_config().batch_size(),
             bytes: BATCH_BYTES,
         };
-        let first_session = (partition == 0).then(|| Arc::clone(&self.session));
+        let idle_session = (partition == 0).then(|| Arc::clone(&self.idle_session));
         let snapshot = Arc::clone(&self.snapshot);
         let queue = self.queue.clone();
         let types = Arc::clone(&self.types);
         let builder = BatchBuilder::new(self.schema(), &self.types, limits);
         let reservation = MemoryConsumer::new(self.name()).register(context.memory_pool());
         let batches = async move {
-            let session = match first_session {
-                Some(session) => Some(session),
+            let session = match &idle_session {
+                Some(idle) => {
+                    let idle = lock(idle).take();
+                    Some(match idle {
+                        Some(session) => session,
+                        None => {
+                            let session = snapshot.open_needed(queue.tasks()).await;
+                            Arc::new(session.map_err(external_error)?)
+                        }
+                    })
+                }
                 None => {
                     let session = snapshot.open_extra(&queue).await;
                     session.map_err(external_error)?.map(Arc::new)
@@ -142,6 +161,7 @@ impl ExecutionPlan for PostgresReadExec {
             };
             let reader = BatchReader {
                 session,
+                idle_session,
                 queue,
                 types,
                 copy: None,
@@ -164,6 +184,8 @@ impl ExecutionPlan for PostgresReadExec {
 struct BatchReader {
     /// `None` if the partition got no connection, and after its last task.
     session: Option<Arc<Session>>,
+    /// Where the first partition puts its session after its last task.
+    idle_session: Option<IdleSession>,
     queue: TaskQueue,
     types: Arc<[Type]>,
     /// The COPY of the last task that this partition took.
@@ -203,15 +225,21 @@ impl BatchReader {
                 self.copy = Some(CopyRows::start(session, &task, &self.types).await?);
             } else {
                 self.copy = None;
-                // The plan has the session of the first partition too, and can read with it again. Any
-                // other one closes before the stream ends, so that the next read can use its connection.
-                if let Some(session) = self.session.take().and_then(Arc::into_inner) {
+                let session = self.session.take();
+                if let Some(idle) = &self.idle_session {
+                    *lock(idle) = session;
+                } else if let Some(session) = session.and_then(Arc::into_inner) {
+                    // before the stream ends, so that the next read can use its connection
                     session.close().await;
                 }
             }
         }
         Ok(None)
     }
+}
+
+fn lock(session: &IdleSession) -> MutexGuard<'_, Option<Arc<Session>>> {
+    session.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn external_error(error: impl Into<anyhow::Error>) -> DataFusionError {

@@ -413,7 +413,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn errors_do_not_contain_a_wrong_password() {
-        let reference = reference("postgres", "localhost", "", Some("SELECT 1"));
+        let reference = reference("postgres", "127.0.0.1", "", Some("SELECT 1"));
         let error = Session::open(&reference, Some(b"hunter2"), false, uncounted())
             .await
             .err()
@@ -430,7 +430,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn the_transaction_is_read_only_and_has_one_snapshot() {
-        let session = open("localhost", "").await.unwrap();
+        let session = open("127.0.0.1", "").await.unwrap();
         for (setting, expected) in [
             ("transaction_isolation", "repeatable read"),
             ("transaction_read_only", "on"),
