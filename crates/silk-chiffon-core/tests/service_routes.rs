@@ -146,7 +146,17 @@ fn provider_errors_print_references_without_their_passwords() {
             "svc://db.example.com/sales?sslmode=require&password=hunter2",
             "svc://db.example.com/sales",
         ),
-        ("svc://reader:hunter2", "svc:REDACTED"),
+        // the URL is invalid, because 99999 is not a port, but the `@` still ends the user part
+        (
+            "svc://reader:p@ss@db.example.com:99999/sales#x",
+            "svc://reader:REDACTED@db.example.com:99999/sales#x",
+        ),
+        (
+            "svc://db.example.com:99999/sales?Password=hunter2",
+            "svc://db.example.com:99999/sales",
+        ),
+        // without an `@`, the URL standard reads a host and a port, and no password
+        ("s3://bucket:99999/x", "s3://bucket:99999/x"),
     ] {
         assert_eq!(printed_reference(reference), printed);
     }

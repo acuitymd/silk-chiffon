@@ -102,38 +102,45 @@ impl Location {
     }
 }
 
-/// Returns a location as it was written, unless it contains a password.
+/// Returns a location as it was written, with any password replaced.
 ///
 /// Use this to print a location that was not parsed successfully. It can be a database URL, which belongs
-/// to no storage backend and can have a password.
+/// to no storage backend and can have a password. The password is where the URL standard puts one, in
+/// the user part that an `@` ends, or where libpq also takes one, in a `password` parameter. Without an
+/// `@`, as in `postgres://reader:secret`, the standard reads `secret` as a port, so this prints it.
 pub fn redact_passwords(location: &str) -> String {
     const REDACTED: &str = "REDACTED";
-    let Ok(mut url) = Url::parse(location) else {
-        // nothing says where the password of an invalid URL is, so print only the scheme
-        return match location.split_once("://") {
-            Some((scheme, rest))
-                if rest.contains(':') || rest.to_ascii_lowercase().contains("password") =>
-            {
-                format!("{scheme}:{REDACTED}")
-            }
-            _ => location.to_owned(),
-        };
+    let (start, rest) = match location.split_once("://") {
+        Some((scheme, rest)) => {
+            let special = ["ftp", "file", "http", "https", "ws", "wss"]
+                .contains(&scheme.to_ascii_lowercase().as_str());
+            let host_end = rest
+                .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+                .unwrap_or(rest.len());
+            let (authority, rest) = rest.split_at(host_end);
+            // the last `@` ends the user part, and its first `:` starts the password
+            let authority = match authority.rsplit_once('@') {
+                Some((user_part, host)) => match user_part.split_once(':') {
+                    Some((user, _)) => format!("{user}:{REDACTED}@{host}"),
+                    None => authority.to_owned(),
+                },
+                None => authority.to_owned(),
+            };
+            (format!("{scheme}://{authority}"), rest)
+        }
+        None => (String::new(), location),
     };
-    let in_user_part = url.password().is_some();
-    let in_query = url
-        .query_pairs()
-        .any(|(name, _)| name.eq_ignore_ascii_case("password"));
-    if !in_user_part && !in_query {
-        return location.to_owned();
-    }
-    if in_user_part {
-        url.set_password(Some(REDACTED))
-            .expect("a URL with a password has a host");
-    }
-    if in_query {
-        url.set_query(None);
-    }
-    url.into()
+    let (rest, fragment) = rest.split_at(rest.find('#').unwrap_or(rest.len()));
+    let rest = match rest.split_once('?') {
+        Some((path, query))
+            if url::form_urlencoded::parse(query.as_bytes())
+                .any(|(name, _)| name.eq_ignore_ascii_case("password")) =>
+        {
+            path
+        }
+        _ => rest,
+    };
+    format!("{start}{rest}{fragment}")
 }
 
 fn parse_storage_url(input: &str, scheme: &str) -> Result<Url, StorageError> {
