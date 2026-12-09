@@ -5,6 +5,8 @@
   "toml": {},
   "excludes": [
     "**/target/",
+    "vendor/datafusion-datasource/",
+    "vendor/datafusion-datasource-parquet/",
     "Cargo.lock"
   ],
   "plugins": [

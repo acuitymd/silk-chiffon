@@ -1,0 +1,9 @@
+# Only for the tests of these crates, with `just test-vendor`. silk-chiffon gets them from the
+# `[patch.crates-io]` section of its own Cargo.toml.
+[workspace]
+members = ["datafusion-datasource", "datafusion-datasource-parquet"]
+resolver = "3"
+
+[patch.crates-io]
+datafusion-datasource = { path = "datafusion-datasource" }
+datafusion-datasource-parquet = { path = "datafusion-datasource-parquet" }

@@ -27,6 +27,11 @@ build-profiling:
 test *args:
     RUST_BACKTRACE=1 cargo nextest run --workspace --all-features --locked {{args}}
 
+# The tests of the patched crates in vendor/. Some read sample files that the crates don't include.
+test-vendor *args:
+    test -d target/parquet-testing || git clone --quiet --depth 1 https://github.com/apache/parquet-testing target/parquet-testing
+    PARQUET_TEST_DATA="{{justfile_directory()}}/target/parquet-testing/data" cargo nextest run --manifest-path vendor/Cargo.toml --target-dir target/vendor --workspace --lib --locked {{args}}
+
 type-check:
     cargo check --workspace --all-features
 
