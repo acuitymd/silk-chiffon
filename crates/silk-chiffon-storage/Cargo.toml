@@ -20,7 +20,7 @@ s3 = ["object_store/aws"]
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64 = { version = "^0.22.1", optional = true }
+base64 = { version = "^0.23.1", optional = true }
 bytes = "^1.12.2"
 bytesize = "^2.7.0"
 clap.workspace = true
