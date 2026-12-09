@@ -73,8 +73,16 @@ impl Session {
         // Some platforms reject the setting, and a read works without it. This runs before the
         // transaction, because an error would abort that, and because `SET TRANSACTION SNAPSHOT` has to
         // be its first statement.
-        let _ = session.client.batch_execute(CHECK_CLIENT_SQL).await;
-        session.begin().await?;
+        let check = session.client.batch_execute(CHECK_CLIENT_SQL).await;
+        if let Err(error) = session.begin().await {
+            // a pooler such as PgBouncer answers the first statement with its reason, and then closes
+            return match check {
+                Err(reason) if session.client.is_closed() => {
+                    Err(anyhow::Error::new(reason).context("Postgres closed the connection"))
+                }
+                _ => Err(error),
+            };
+        }
         Ok(session)
     }
 
@@ -91,7 +99,7 @@ impl Session {
         &self,
         statement: impl Future<Output = Result<T, tokio_postgres::Error>>,
     ) -> Result<T> {
-        let error = match statement.await {
+        let mut error = match statement.await {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
@@ -104,8 +112,14 @@ impl Session {
             if let Some(connection) = connection
                 && let Ok(Err(reason)) = connection.await
             {
-                return Err(reason.into());
+                error = reason;
             }
+        }
+        if is_cut_off(&error) {
+            // such as when the server ends the session while it waits for the client to read rows
+            return Err(anyhow::Error::new(error).context(
+                "the connection closed in the middle of a message from Postgres, so the server could not send its reason",
+            ));
         }
         Err(error.into())
     }
@@ -156,6 +170,14 @@ impl Session {
 }
 
 type ConnectionTask = JoinHandle<Result<(), tokio_postgres::Error>>;
+
+/// Returns whether the connection closed before the end of a message, which tokio-util reports only in
+/// these words.
+fn is_cut_off(error: &tokio_postgres::Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|error| error.to_string() == "bytes remaining on stream")
+}
 
 /// Tries each address of the host until a server answers.
 async fn connect<T>(

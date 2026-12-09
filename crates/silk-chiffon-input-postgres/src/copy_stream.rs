@@ -60,10 +60,18 @@ impl CopyRows {
         // answer. If the COPY failed, the server rejects the next statement. Drop the stream first,
         // because its unread messages could block the answer to that statement.
         self.rows = None;
-        self.session
+        let answer = self
+            .session
             .run(self.session.client.batch_execute("SELECT 1"))
-            .await
-            .context("Postgres did not complete the COPY")?;
+            .await;
+        answer.with_context(|| {
+            if self.session.client.is_closed() {
+                // such as after `idle_in_transaction_session_timeout`, while the rows were written
+                "Postgres closed the connection after the last row"
+            } else {
+                "Postgres did not complete the COPY"
+            }
+        })?;
         self.completed = true;
         Ok(None)
     }
