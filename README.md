@@ -280,6 +280,15 @@ Polars 2.2.0 panics when it reads any column of a file that has an `interval` co
 
 **Unusual precisions.** If the scale is negative or above the precision, the decimal is wide enough for every value, so `numeric(5,-2)` becomes `Decimal128(7,0)`. A `numeric` with more than 76 digits becomes `Decimal256(76,s)`, where `s` is at most 76, and a value that does not fit is an error. Postgres does not report the precision of a domain inside an array, so the items of such an array become `Decimal256(76,38)`.
 
+**Loading into BigQuery.** A Parquet file from silk-chiffon loads into BigQuery with these differences:
+
+- **Decimals:** BigQuery loads them as `NUMERIC` by default, and the load fails on a value that `NUMERIC` cannot hold, such as one with more than 9 digits after the point. Allow `BIGNUMERIC` too, as in `bq load --source_format=PARQUET --decimal_target_types=NUMERIC --decimal_target_types=BIGNUMERIC`.
+- **`json`, `jsonb`, `uuid`, and `interval`:** these become `BYTES`. To get strings, cast them in Postgres, as the next paragraph shows.
+- **`timestamp`:** this becomes `TIMESTAMP` in UTC, unless the load's schema says `DATETIME`.
+- **Errors:** a load with `--parquet_enable_list_inference` rejects arrays with a null item, and BigQuery rejects dates before the year 1.
+
+In a test that allowed `BIGNUMERIC`, every other value loaded unchanged, for columns of every Arrow type in the table above, with writer v1 and v2, `--parquet-arrow-metadata`, `--parquet-encoding plain`, and `--parquet-dictionary-all-off`.
+
 **Text instead of `uuid`, `json`, `jsonb`, or `interval`.** Cast the columns in Postgres:
 
 ```bash
