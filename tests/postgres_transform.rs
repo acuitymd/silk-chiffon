@@ -814,6 +814,97 @@ async fn intervals_keep_what_each_format_can_store() {
 
 #[tokio::test]
 #[ignore = "needs the server from `just test-postgres`"]
+async fn an_unsupported_column_is_an_error_only_if_the_command_uses_it() {
+    let admin = connect("postgres").await;
+    let sql = "
+        CREATE SCHEMA unsupported;
+        CREATE TABLE unsupported.hosts AS SELECT 1 AS id, inet '10.0.0.1' AS address;
+        CREATE TABLE unsupported.names AS SELECT 2 AS id, 'b' AS name;
+    ";
+    admin.batch_execute(sql).await.unwrap();
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join("addresses.parquet");
+    silk_chiffon()
+        .timeout(Duration::from_secs(120))
+        .args(["transform", "--from", &url("postgres")])
+        .args(["--postgres-query", "SELECT 2 AS id, '10.0.0.2' AS address"])
+        .arg("--to")
+        .arg(&file)
+        .assert()
+        .success();
+
+    let hosts = url("postgres/unsupported/hosts");
+    let names = url("postgres/unsupported/names");
+    let file = file.to_str().unwrap();
+    let query = ["--postgres-query", "TABLE unsupported.hosts"];
+    let no_rows = "SELECT * FROM data LIMIT 0";
+    for (source, expected_ids, errors) in [
+        (
+            vec!["--from", &hosts],
+            vec![1],
+            vec![
+                vec![],
+                vec!["--exclude-columns", "address"],
+                vec!["--sort-by", "address"],
+                vec!["--query", no_rows],
+                vec!["--query", "DESCRIBE data"],
+            ],
+        ),
+        (
+            [&["--from", &url("postgres")], &query[..]].concat(),
+            vec![1],
+            vec![vec![], vec!["--exclude-columns", "address"]],
+        ),
+        // the column is text in the file
+        (
+            vec!["--from", &hosts, "--from", file],
+            vec![1, 2],
+            vec![
+                vec![],
+                vec!["--query", no_rows],
+                vec!["--query", "SELECT address FROM data WHERE id = 2"],
+            ],
+        ),
+        (
+            vec!["--from", file, "--from", &hosts],
+            vec![1, 2],
+            vec![vec![], vec!["--query", no_rows]],
+        ),
+        // `names` does not have the column
+        (
+            vec!["--from", &names, "--from", &hosts],
+            vec![1, 2],
+            vec![vec![], vec!["--query", no_rows]],
+        ),
+    ] {
+        let without = ["--query", "SELECT id FROM data ORDER BY id"];
+        let batches = transform(&[&source[..], &without].concat());
+        assert_eq!(ids(&batches), expected_ids, "{source:?}");
+        assert_eq!(batches[0].num_columns(), 1, "{source:?}");
+
+        for arguments in errors {
+            let directory = TempDir::new().unwrap();
+            silk_chiffon()
+                .timeout(Duration::from_secs(120))
+                .arg("transform")
+                .args(&source)
+                .args(&arguments)
+                .arg("--to")
+                .arg(directory.path().join("output.arrow"))
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "column \"address\" has the unsupported type inet; \
+                     cast it in --postgres-query, for example \"address\"::text",
+                ));
+            let files = fs::read_dir(directory.path()).unwrap().count();
+            assert_eq!(files, 0, "{source:?} {arguments:?}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
 async fn a_server_error_after_many_rows_fails_the_command() {
     let directory = TempDir::new().unwrap();
     let output = directory.path().join("output.parquet");

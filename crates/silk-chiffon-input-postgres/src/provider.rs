@@ -33,7 +33,7 @@ use crate::{
 
 /// A table or query.
 pub(crate) struct PostgresTable {
-    source: DescribedSource,
+    pub(crate) source: DescribedSource,
     snapshot: Arc<SourceSnapshot>,
     first_session_has_a_scan: AtomicBool,
 }
@@ -123,6 +123,7 @@ impl TableProvider for PostgresTable {
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let fields = self.source.schema.fields();
         let columns = projection.map_or_else(|| (0..fields.len()).collect(), <[usize]>::to_vec);
+        self.source.check_types(projection)?;
         // leaving a filter out would return too many rows
         let conditions = filters
             .iter()
@@ -213,6 +214,7 @@ mod tests {
         test_postgres::{
             PASSWORD, connect, connect_to_standby, create_schema, reference, standby_port,
         },
+        unsupported::reject_unsupported_types,
     };
 
     fn limit(max: usize) -> ConnectionLimit {
@@ -253,6 +255,7 @@ mod tests {
         table: PostgresTable,
         sql: &str,
     ) -> datafusion::common::Result<DataFrame> {
+        reject_unsupported_types(context, &table);
         let data = context.read_table(Arc::new(table))?.into_view();
         context.register_table("data", data)?;
         context.sql(sql).await
@@ -514,13 +517,147 @@ mod tests {
     async fn the_cast_in_the_error_of_an_unsupported_type_returns_its_text() {
         for (value, expected) in CASTS {
             let query = format!("SELECT {value} AS value");
-            let error = message(open("", Some(&query)).await.expect_err(value));
+            let table = open("", Some(&query)).await.unwrap();
+            // without `reject_unsupported_types`, so this is the error of `scan`
+            let data = SessionContext::new().read_table(Arc::new(table)).unwrap();
+            let error = message(data.collect().await.expect_err(value));
             let (_, cast) = error.rsplit_once("for example ").expect(value);
 
             let query = format!("SELECT {cast} AS value FROM ({query}) AS sample");
             let table = open("", Some(&query)).await.unwrap();
             let batches = read(table, "SELECT * FROM data").await.unwrap();
             assert_eq!(batches[0]["value"].as_string::<i32>().value(0), *expected);
+        }
+    }
+
+    /// Creates `hosts` with two columns of an unsupported type, and returns it as a table and as a query.
+    async fn create_hosts(schema: &str) -> [(String, Option<String>); 2] {
+        let admin = create_schema(schema).await;
+        let sql = "
+            CREATE TABLE hosts (id bigint PRIMARY KEY, address inet, name text, gateway inet NOT NULL);
+            INSERT INTO hosts VALUES
+                (1, '10.0.0.1', 'a', '10.0.0.9'), (2, NULL, 'b', '10.0.0.9'), (3, '10.0.0.3', NULL, '::1');
+        ";
+        admin.batch_execute(sql).await.unwrap();
+        [
+            (format!("/{schema}/hosts"), None),
+            (String::new(), Some(format!("TABLE {schema}.hosts"))),
+        ]
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_source_can_be_read_without_its_unsupported_columns() {
+        for (suffix, query) in create_hosts("without_unsupported").await {
+            for (sql, columns, expected) in [
+                ("SELECT id FROM data", vec!["id"], vec![1, 2, 3]),
+                (
+                    "SELECT * EXCLUDE (address, gateway) FROM data",
+                    vec!["id", "name"],
+                    vec![1, 2, 3],
+                ),
+                (
+                    "SELECT id FROM (SELECT * FROM data) WHERE name IS NOT NULL",
+                    vec!["id"],
+                    vec![1, 2],
+                ),
+                ("SELECT count(*) FROM data", vec!["count(*)"], vec![3]),
+                (
+                    "SELECT a.id FROM data AS a JOIN data AS b ON a.id = b.id + 1",
+                    vec!["id"],
+                    vec![2, 3],
+                ),
+                (
+                    "SELECT id FROM data AS a
+                    WHERE EXISTS (SELECT * FROM data AS b WHERE b.id = a.id + 1)",
+                    vec!["id"],
+                    vec![1, 2],
+                ),
+                (
+                    "SELECT (SELECT max(b.id) FROM data AS b WHERE b.id = a.id) AS id FROM data AS a",
+                    vec!["id"],
+                    vec![1, 2, 3],
+                ),
+                (
+                    "SELECT b.id FROM data AS a, LATERAL (SELECT * FROM data WHERE id = a.id + 1) AS b",
+                    vec!["id"],
+                    vec![2, 3],
+                ),
+            ] {
+                let table = open(&suffix, query.as_deref()).await.unwrap();
+                let batches = read(table, sql).await;
+                let batches = batches.unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let schema = batches[0].schema();
+                let names = schema.fields().iter().map(|field| field.name());
+                assert_eq!(names.collect::<Vec<_>>(), columns, "{sql}");
+                let mut numbers = numbers(&batches);
+                numbers.sort_unstable();
+                assert_eq!(numbers, expected, "{sql}");
+            }
+        }
+    }
+
+    /// Returns the error of a query that fails before it reads a row.
+    async fn planning_error(suffix: &str, query: Option<&str>, sql: &str) -> String {
+        let table = open(suffix, query).await.unwrap();
+        let frame = plan(&SessionContext::new(), table, sql).await;
+        let frame = frame.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        message(frame.create_physical_plan().await.expect_err(sql))
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn using_an_unsupported_column_is_an_error() {
+        for (suffix, query) in create_hosts("using_unsupported").await {
+            for sql in [
+                "SELECT * FROM data",
+                "SELECT * EXCLUDE (gateway) FROM data",
+                "SELECT address AS id FROM data",
+                "SELECT id, lower(address) FROM data",
+                "SELECT address + 1, address[1], address.street FROM data",
+                "SELECT id FROM data WHERE address = '10.0.0.1'",
+                "SELECT id FROM data WHERE address IS NULL",
+                "SELECT id FROM data WHERE address IS NOT NULL",
+                "SELECT count(address) FROM data",
+                "SELECT count(DISTINCT address) FROM data",
+                "SELECT id FROM data GROUP BY id, address",
+                "SELECT id FROM data ORDER BY address",
+                "SELECT a.id FROM data AS a JOIN data AS b ON a.address = b.address",
+                "SELECT id FROM data NATURAL JOIN (SELECT * FROM data) AS b",
+                "SELECT id FROM data WHERE id IN (SELECT id FROM data WHERE address = '10.0.0.1')",
+                "SELECT (SELECT max(address) FROM data)",
+                // DataFusion reads nothing for these, and the output would have the column anyway
+                "SELECT * FROM data LIMIT 0",
+                "SELECT address FROM data WHERE false",
+                "SELECT max(address) FROM data WHERE false",
+                "SELECT a.id, b.address FROM data AS a LEFT JOIN data AS b ON false",
+                // these return the type of the column
+                "DESCRIBE data",
+                "DESCRIBE SELECT address FROM data",
+                "SHOW COLUMNS FROM data",
+                "SELECT arrow_typeof(address) FROM data",
+            ] {
+                let error = planning_error(&suffix, query.as_deref(), sql).await;
+                let expected = "column \"address\" has the unsupported type inet; \
+                    cast it in --postgres-query, for example \"address\"::text";
+                assert!(error.contains(expected), "{sql}: {error}");
+            }
+
+            // this one is NOT NULL, so an answer would not need its values
+            for sql in [
+                "SELECT count(gateway) FROM data",
+                "SELECT id FROM data WHERE gateway IS NOT NULL",
+            ] {
+                let error = planning_error(&suffix, query.as_deref(), sql).await;
+                let expected = r#"column "gateway" has the unsupported type inet"#;
+                assert!(error.contains(expected), "{sql}: {error}");
+            }
+
+            // DataFusion rejects this one itself, and the README has its message
+            let table = open(&suffix, query.as_deref()).await.unwrap();
+            let sum = "SELECT sum(address) FROM data";
+            let error = message(read(table, sum).await.expect_err(sum));
+            assert!(error.contains("SUM not supported for Null"), "{error}");
         }
     }
 

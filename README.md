@@ -197,7 +197,7 @@ These are the filters that Postgres applies:
 | `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, or `NOT IN`, with literals | `smallint`, `int`, `bigint`, `numeric`, `boolean`, `date`, `timestamp`, `timestamptz` |
 | `=`, `<>`, `IN`, or `NOT IN`, with literals                                  | `text` and `varchar`, in a UTF-8 database and without a nondeterministic collation    |
 | the column itself, as in `WHERE paid` or `WHERE NOT paid`                    | `boolean`                                                                             |
-| `IS NULL`, `IS NOT NULL`                                                     | every type                                                                            |
+| `IS NULL`, `IS NOT NULL`                                                     | every supported type                                                                  |
 
 It also applies `OR` and `NOT` if it can apply every part of them. The conditions that a `WHERE` joins with `AND` are separate filters, so Postgres can apply some of them and silk-chiffon the rest. silk-chiffon applies `LIKE`, functions, casts, and every comparison that is not in the table, such as those of a `uuid` or `double precision` column.
 
@@ -257,7 +257,16 @@ If a row-level security policy applies to the role, the command fails, because t
 | domains                                  | the Arrow type of the base type                       |
 | one-dimensional arrays                   | `List`                                                |
 
-A column of any other type is an error before the first row is read. Cast it in `--postgres-query`, as in `location::text`.
+A column of any other type, such as `inet` or `point`, is an error if the command uses it. The error comes before the first row is read. Cast the column in `--postgres-query`, as in `location::text`, or leave it out:
+
+```bash
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales/public/stores \
+  --query "SELECT * EXCLUDE (location) FROM data" \
+  --to stores.parquet
+```
+
+Without `--query`, a command uses all columns. `--exclude-columns` does not prevent the error, because it drops columns after they were read. A filter on the column, `count(location)`, and `DESCRIBE data` are errors too, but `count(*)` works. For `sum(location)`, the error is DataFusion's `SUM not supported for Null`. If a command has several inputs and the column is unsupported in one of them, `--query` cannot use that column of the others either.
 
 **Decimals for DuckDB and Polars.** `sum` and `avg` of a `numeric` have no declared precision, so they become `Decimal256(76,38)`. DuckDB 2.0.1 reads a Parquet decimal with more than 38 digits as `DOUBLE`, and Polars 2.2.0 cannot read it. Cast the column to a smaller precision, as `sum(total)::numeric(18,2)` does in the example at the top of this section.
 

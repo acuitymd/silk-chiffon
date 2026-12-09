@@ -7,6 +7,7 @@ use arrow::datatypes::{
     IntervalUnit, TimeUnit,
 };
 use arrow_schema::extension::{Json, Uuid};
+use datafusion::common::DataFusionError;
 use postgres_protocol::escape::escape_identifier;
 use thiserror::Error;
 use tokio_postgres::types::{Kind, Type};
@@ -19,6 +20,12 @@ use tokio_postgres::types::{Kind, Type};
 pub(crate) struct UnsupportedType {
     column: String,
     postgres_type: String,
+}
+
+impl From<UnsupportedType> for DataFusionError {
+    fn from(error: UnsupportedType) -> Self {
+        Self::Plan(error.to_string())
+    }
 }
 
 /// Returns the Arrow field for a Postgres column.

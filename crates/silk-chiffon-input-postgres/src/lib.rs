@@ -20,6 +20,7 @@ mod tasks;
 mod test_postgres;
 mod tls;
 mod types;
+mod unsupported;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ use args::PostgresInputArgs;
 use password::find_password;
 use provider::PostgresTable;
 use reference::PostgresReference;
+use unsupported::reject_unsupported_types;
 
 /// Returns the Postgres service-input definition registered by a host application.
 pub fn definition() -> ServiceInputDefinition {
@@ -44,7 +46,7 @@ pub fn definition() -> ServiceInputDefinition {
 
 fn create_provider<'a>(
     reference: &'a str,
-    _session: &'a SessionContext,
+    session: &'a SessionContext,
     args: &'a PostgresInputArgs,
 ) -> BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
     Box::pin(async move {
@@ -58,6 +60,7 @@ fn create_provider<'a>(
             args.connection_limit.clone(),
         )
         .await?;
+        reject_unsupported_types(session, &table);
         Ok(Arc::new(table) as Arc<dyn TableProvider>)
     })
 }

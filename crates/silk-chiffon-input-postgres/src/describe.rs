@@ -3,7 +3,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use postgres_protocol::escape::escape_identifier;
 use tokio_postgres::{Column, types::Type};
 
@@ -90,6 +90,8 @@ const RELATION_SQL: &str = "
 ";
 
 pub(crate) struct DescribedSource {
+    /// The Arrow field of each column. It is `Null` if the type of the column is not supported, and
+    /// `check_types` then returns an error.
     pub(crate) schema: SchemaRef,
     /// The Postgres type of each field in `schema`.
     pub(crate) types: Vec<Type>,
@@ -98,6 +100,20 @@ pub(crate) struct DescribedSource {
     pub(crate) bytewise_text: Vec<bool>,
     /// `None` for a query.
     pub(crate) relation: Option<Relation>,
+}
+
+impl DescribedSource {
+    /// Returns an error if one of the columns with these indexes has an unsupported type. `None` means all
+    /// columns.
+    pub(crate) fn check_types(&self, columns: Option<&[usize]>) -> Result<(), UnsupportedType> {
+        let all = (0..self.types.len()).collect::<Vec<_>>();
+        for &index in columns.unwrap_or(&all) {
+            let name = self.schema.field(index).name();
+            // a modifier does not decide whether a type is supported
+            arrow_field(name, &self.types[index], -1, true)?;
+        }
+        Ok(())
+    }
 }
 
 /// The facts that decide whether a relation can be read in page ranges, and whether Postgres can filter
@@ -178,7 +194,7 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
         column
             .column_id()
             .is_none_or(|id| !non_null_columns.contains(&id))
-    })?;
+    });
     Ok(DescribedSource {
         schema,
         types: postgres_types(statement.columns()),
@@ -208,30 +224,27 @@ async fn describe_query(session: &Session, query: &str) -> Result<DescribedSourc
         }
     }
     Ok(DescribedSource {
-        schema: arrow_schema(statement.columns(), |_| true)?,
+        schema: arrow_schema(statement.columns(), |_| true),
         types: postgres_types(statement.columns()),
         bytewise_text: vec![false; statement.columns().len()],
         relation: None,
     })
 }
 
-fn arrow_schema(
-    columns: &[Column],
-    is_nullable: impl Fn(&Column) -> bool,
-) -> Result<SchemaRef, UnsupportedType> {
-    let fields = columns
-        .iter()
-        .map(|column| {
-            let nullable = is_nullable(column);
-            arrow_field(
-                column.name(),
-                column.type_(),
-                column.type_modifier(),
-                nullable,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Arc::new(Schema::new(fields)))
+fn arrow_schema(columns: &[Column], is_nullable: impl Fn(&Column) -> bool) -> SchemaRef {
+    let fields = columns.iter().map(|column| {
+        let nullable = is_nullable(column);
+        arrow_field(
+            column.name(),
+            column.type_(),
+            column.type_modifier(),
+            nullable,
+        )
+        // A column that nothing uses needs a type too. DataFusion accepts a `Null` in most expressions, so
+        // its own errors rarely come before the one that names the Postgres type.
+        .unwrap_or_else(|_| Field::new(column.name(), DataType::Null, true))
+    });
+    Arc::new(Schema::new(fields.collect::<Vec<_>>()))
 }
 
 fn postgres_types(columns: &[Column]) -> Vec<Type> {
@@ -424,18 +437,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_source_that_cannot_be_read_is_an_error() {
-        let admin = create_schema("unreadable").await;
-        let sql = "CREATE TABLE places (id int, location point)";
-        admin.batch_execute(sql).await.unwrap();
-
-        let unsupported = r#"column "location" has the unsupported type point"#;
+        create_schema("unreadable").await;
         for (described, expected) in [
             (
                 describe_table("unreadable", "missing").await,
                 "does not exist",
             ),
-            (describe_table("unreadable", "places").await, unsupported),
-            (describe_query("TABLE unreadable.places").await, unsupported),
             (
                 describe_query("SELECT 1 AS id, 2 AS other, 3 AS id").await,
                 r#"more than one column named "id""#,
@@ -495,10 +502,14 @@ mod tests {
     /// the cast in the error works.
     async fn assert_unsupported(session: &Session, value: &str, type_name: &str) {
         let query = format!(r#"SELECT {value} AS "the value""#);
-        let Err(error) = describe_again(session, &query).await else {
-            panic!("{type_name} is supported");
-        };
-        let error = format!("{error:#}");
+        let described = describe_again(session, &query).await;
+        let described = described.unwrap_or_else(|error| panic!("{type_name}: {error:#}"));
+        let placeholder = Field::new("the value", DataType::Null, true);
+        assert_eq!(*described.schema.field(0), placeholder, "{type_name}");
+        let error = described
+            .check_types(None)
+            .expect_err(type_name)
+            .to_string();
         let expected = format!(
             "column \"the value\" has the unsupported type {type_name}; \
              cast it in --postgres-query, for example "
@@ -551,6 +562,7 @@ mod tests {
             let described = describe_again(&session, &query).await;
             let described = described.unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!(*described.schema, Schema::new(vec![expected]), "{name}");
+            described.check_types(None).unwrap();
             supported += 1;
         }
         // 21 types of `pg_catalog`, 5 domains of `information_schema`, and their arrays
