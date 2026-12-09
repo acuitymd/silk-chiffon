@@ -58,6 +58,18 @@ fn send(child: &Child, signal: Signal) {
     kill_process(Pid::from_child(child), signal).unwrap();
 }
 
+/// Waits until the kernel has delivered the signal to the transform. Linux merges a second signal
+/// into one of the same kind that it has not delivered yet, and shows the pending ones in /proc.
+#[cfg(target_os = "linux")]
+fn wait_until_delivered(child: &Child, signal: Signal) {
+    let bit = 1 << (signal.as_raw() - 1);
+    let status = format!("/proc/{}/status", child.id());
+    while fs::read_to_string(&status).unwrap().lines().any(|line| {
+        line.strip_prefix("ShdPnd:")
+            .is_some_and(|mask| u64::from_str_radix(mask.trim(), 16).unwrap() & bit != 0)
+    }) {}
+}
+
 /// Waits for the transform to end, and returns its status and what it printed to stderr.
 fn finish(mut child: Child) -> (ExitStatus, String) {
     let started = Instant::now();
@@ -122,6 +134,9 @@ fn an_ignored_sigint_stays_ignored() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Only on Linux: macOS merges two signals sent back to back too, but does not show another
+/// process's pending signals, so a test there cannot wait until the first is delivered.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_second_signal_ends_the_transform_at_once() {
     let inputs = TempDir::new().unwrap();
@@ -130,8 +145,10 @@ fn a_second_signal_ends_the_transform_at_once() {
     let mut child = start(&input, &outputs.path().join("output.arrow"), false);
     wait_for_staging_file(outputs.path(), &mut child);
 
-    // back to back, so that nothing in the transform runs between them
+    // the second follows as soon as the first is delivered, when tokio may not have passed the
+    // first to the transform yet
     send(&child, Signal::INT);
+    wait_until_delivered(&child, Signal::INT);
     send(&child, Signal::INT);
     let (status, stderr) = finish(child);
 

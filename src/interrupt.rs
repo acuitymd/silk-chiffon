@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
 };
 
@@ -60,6 +60,8 @@ pub(crate) struct Interrupt {
     received: CancellationToken,
     /// Set when the transform starts writing. Until then, dropping it leaves nothing behind.
     writing: Arc<AtomicBool>,
+    /// The number of the first signal, which the signal handler records before the listener runs.
+    arrived: Arc<AtomicI32>,
 }
 
 impl Interrupt {
@@ -67,7 +69,7 @@ impl Interrupt {
     /// cannot take the first signal to a later one for its second.
     pub(crate) fn listen() -> io::Result<(Self, AbortOnDropHandle<()>)> {
         let interrupt = Self::default();
-        let mut signals = Signals::listen()?;
+        let mut signals = Signals::listen(&interrupt.arrived)?;
         let listener = interrupt.clone();
         let task = tokio::spawn(async move {
             let first = signals.next().await;
@@ -119,11 +121,10 @@ impl Interrupt {
 
     /// Fails if a signal arrived after the stream ended. The outputs had all their rows by then, so
     /// they completed and stay, but a shell script that runs the transform still has to see that it
-    /// was interrupted, or it carries on.
+    /// was interrupted, or it carries on. This reads what the signal handler recorded, since the
+    /// listener may not have run since the signal arrived.
     pub(crate) fn after_writing(&self) -> anyhow::Result<()> {
-        self.signal
-            .get()
-            .map_or(Ok(()), |&interrupted| Err(interrupted.into()))
+        Signals::arrived(&self.arrived).map_or(Ok(()), |interrupted| Err(interrupted.into()))
     }
 
     fn signal(&self) -> Interrupted {
@@ -144,7 +145,7 @@ mod unix {
         io, ptr,
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicI32, Ordering},
         },
     };
 
@@ -157,19 +158,19 @@ mod unix {
     pub(super) struct Signals {
         interrupt: Option<Signal>,
         terminate: Option<Signal>,
-        /// The actions that end the process at the second signal, removed on drop.
-        second: Vec<SigId>,
+        /// The signal handler's actions, removed on drop.
+        actions: Vec<SigId>,
     }
 
     impl Signals {
-        pub(super) fn listen() -> io::Result<Self> {
-            let received = Arc::new(AtomicUsize::new(0));
-            let mut second = Vec::new();
+        /// Listens, and records the number of the first signal in `arrived`.
+        pub(super) fn listen(arrived: &Arc<AtomicI32>) -> io::Result<Self> {
+            let mut actions = Vec::new();
             let mut listen = |number, kind| {
                 if is_ignored(number) {
                     return Ok(None);
                 }
-                second.push(end_at_second(number, Arc::clone(&received))?);
+                actions.push(record(number, Arc::clone(arrived))?);
                 signal(kind).map(Some)
             };
             let interrupt = listen(libc::SIGINT, SignalKind::interrupt())?;
@@ -177,17 +178,34 @@ mod unix {
             Ok(Self {
                 interrupt,
                 terminate,
-                second,
+                actions,
             })
         }
 
         pub(super) async fn next(&mut self) -> Interrupted {
             tokio::select! {
-                Some(()) = receive(&mut self.interrupt) => Interrupted::new("SIGINT", libc::SIGINT),
-                Some(()) = receive(&mut self.terminate) => Interrupted::new("SIGTERM", libc::SIGTERM),
+                Some(()) = receive(&mut self.interrupt) => interrupted(libc::SIGINT),
+                Some(()) = receive(&mut self.terminate) => interrupted(libc::SIGTERM),
                 else => pending().await,
             }
         }
+
+        /// The first signal that `listen` recorded in `arrived`.
+        pub(super) fn arrived(arrived: &AtomicI32) -> Option<Interrupted> {
+            match arrived.load(Ordering::SeqCst) {
+                0 => None,
+                number => Some(interrupted(number)),
+            }
+        }
+    }
+
+    fn interrupted(number: libc::c_int) -> Interrupted {
+        let name = if number == libc::SIGINT {
+            "SIGINT"
+        } else {
+            "SIGTERM"
+        };
+        Interrupted::new(name, number)
     }
 
     async fn receive(signal: &mut Option<Signal>) -> Option<()> {
@@ -199,23 +217,27 @@ mod unix {
 
     impl Drop for Signals {
         fn drop(&mut self) {
-            for id in self.second.drain(..) {
+            for id in self.actions.drain(..) {
                 signal_hook_registry::unregister(id);
             }
         }
     }
 
-    /// Ends the process at the second SIGINT or SIGTERM that `received` counts. This runs in the
-    /// signal handler, which sees every signal, while tokio merges the signals that arrive before
-    /// the listener runs again into one.
-    fn end_at_second(number: libc::c_int, received: Arc<AtomicUsize>) -> io::Result<SigId> {
+    /// Records the first SIGINT or SIGTERM in `arrived`, and ends the process at the second. This
+    /// runs in the signal handler, which sees every signal that the kernel delivers. tokio merges
+    /// the signals that arrive before the listener runs again into one, and the listener may not
+    /// run before the transform ends.
+    fn record(number: libc::c_int, arrived: Arc<AtomicI32>) -> io::Result<SigId> {
         let message: &'static [u8] = if number == libc::SIGINT {
             b"Error: interrupted again by SIGINT, so the unfinished outputs were not removed\n"
         } else {
             b"Error: interrupted again by SIGTERM, so the unfinished outputs were not removed\n"
         };
         let action = move || {
-            if received.fetch_add(1, Ordering::SeqCst) > 0 {
+            if arrived
+                .compare_exchange(0, number, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
                 // SAFETY: write, signal and raise are async-signal-safe, and the message is static
                 unsafe {
                     libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
@@ -246,7 +268,11 @@ use other::Signals;
 
 #[cfg(not(unix))]
 mod other {
-    use std::{future::pending, io};
+    use std::{
+        future::pending,
+        io,
+        sync::{Arc, atomic::AtomicI32},
+    };
 
     use super::Interrupted;
 
@@ -254,12 +280,31 @@ mod other {
     pub(super) struct Signals;
 
     impl Signals {
-        pub(super) fn listen() -> io::Result<Self> {
+        pub(super) fn listen(_arrived: &Arc<AtomicI32>) -> io::Result<Self> {
             Ok(Self)
         }
 
         pub(super) async fn next(&mut self) -> Interrupted {
             pending().await
         }
+
+        pub(super) fn arrived(_arrived: &AtomicI32) -> Option<Interrupted> {
+            None
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::Interrupt;
+
+    #[tokio::test]
+    async fn a_signal_the_listener_has_not_seen_still_fails_the_transform() {
+        let (interrupt, _listener) = Interrupt::listen().unwrap();
+        // the listener task cannot run on this single-threaded runtime until the test awaits, and
+        // raise runs the signal handler before it returns
+        // SAFETY: the handler that `listen` installed takes the signal
+        unsafe { libc::raise(libc::SIGINT) };
+        assert!(interrupt.after_writing().is_err());
     }
 }
