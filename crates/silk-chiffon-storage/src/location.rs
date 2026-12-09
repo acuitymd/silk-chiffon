@@ -106,29 +106,36 @@ impl Location {
 ///
 /// Use this to print a location that was not parsed successfully. It can be a database URL, which belongs
 /// to no storage backend and can have a password. The password is where the URL standard puts one, in
-/// the user part that an `@` ends, or where libpq also takes one, in a `password` parameter. Without an
-/// `@`, as in `postgres://reader:secret`, the standard reads `secret` as a port, so this prints it.
+/// the user part that an `@` ends, or where libpq also takes one: in a `password` parameter, and for
+/// `postgres` and `postgresql`, in a user part that the first `@` ends if no `/` comes before it, so that
+/// the password can contain `?` or `#`. Without an `@`, as in `postgres://reader:secret`, both read
+/// `secret` as a port, so this prints it.
 pub fn redact_passwords(location: &str) -> String {
     const REDACTED: &str = "REDACTED";
     let (start, rest) = match location.split_once("://") {
         Some((scheme, rest)) => {
             let special = ["ftp", "file", "http", "https", "ws", "wss"]
                 .contains(&scheme.to_ascii_lowercase().as_str());
-            let host_end = rest
-                .find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
-                .unwrap_or(rest.len());
-            let (authority, rest) = rest.split_at(host_end);
-            // the last `@` ends the user part, and its first `:` starts the password
-            let authority = match authority.rsplit_once('@') {
-                Some((user_part, host)) => match user_part.split_once(':') {
-                    Some((user, _)) => format!("{user}:{REDACTED}@{host}"),
-                    None => authority.to_owned(),
-                },
-                None => authority.to_owned(),
+            let host_end = |rest: &str| {
+                rest.find(|c| matches!(c, '/' | '?' | '#') || (special && c == '\\'))
+                    .unwrap_or(rest.len())
             };
-            (format!("{scheme}://{authority}"), rest)
+            // the last `@` of the authority ends the user part, and its first `:` starts the password
+            let mut user_end = rest[..host_end(rest)].rfind('@');
+            if matches!(scheme, "postgres" | "postgresql") {
+                let libpq_end = rest
+                    .find(|c| matches!(c, '@' | '/'))
+                    .filter(|&end| rest[end..].starts_with('@'));
+                user_end = user_end.max(libpq_end);
+            }
+            let rest = match user_end.and_then(|end| Some((rest[..end].find(':')?, end))) {
+                Some((colon, end)) => format!("{}:{REDACTED}{}", &rest[..colon], &rest[end..]),
+                None => rest.to_owned(),
+            };
+            let (authority, rest) = rest.split_at(host_end(&rest));
+            (format!("{scheme}://{authority}"), rest.to_owned())
         }
-        None => (String::new(), location),
+        None => (String::new(), location.to_owned()),
     };
     let (rest, fragment) = rest.split_at(rest.find('#').unwrap_or(rest.len()));
     let rest = match rest.split_once('?') {

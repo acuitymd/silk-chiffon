@@ -155,6 +155,15 @@ fn provider_errors_print_references_without_their_passwords() {
             "svc://db.example.com:99999/sales?Password=hunter2",
             "svc://db.example.com:99999/sales",
         ),
+        // libpq ends the user part at the first `@` that no `/` precedes, so `?` and `#` are in the password
+        (
+            "postgresql://reader:pa?ss@db.example.com/sales",
+            "postgresql://reader:REDACTED@db.example.com/sales",
+        ),
+        (
+            "postgres://reader:secret#1@db.example.com/sales/public/orders",
+            "postgres://reader:REDACTED@db.example.com/sales/public/orders",
+        ),
         // without an `@`, the URL standard reads a host and a port, and no password
         ("s3://bucket:99999/x", "s3://bucket:99999/x"),
     ] {
