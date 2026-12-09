@@ -277,8 +277,8 @@ async fn errors_do_not_print_the_password_of_a_url() {
         "POSTGRES://reader:secret@db.example.com/sales/public/orders",
         "POSTGRES://db.example.com/sales/public/orders?password=secret",
         "postgres://db.example.com/sales/public/orders?PASSWORD=secret",
-        // not a valid URL, because `secret` is where the port belongs
-        "postgres://reader:secret#1@db.example.com/sales/public/orders",
+        // not a valid URL, because the port is too large
+        "postgres://reader:secret@db.example.com:99999/sales/public/orders",
     ] {
         for arguments in [
             vec!["detect", url],
