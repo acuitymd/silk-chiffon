@@ -428,6 +428,107 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
+    async fn the_first_values_that_arrow_cannot_hold_are_errors() {
+        let timestamp = "a timestamp is outside Arrow's range";
+        let infinite_timestamp = "an infinite timestamp has no Arrow equivalent";
+        let interval = "an interval is outside Arrow's range";
+        for (value, expected) in [
+            ("date '-infinity'", "an infinite date has no Arrow"),
+            ("time '24:00:00'", "the time 24:00:00 is outside Arrow's"),
+            ("timestamp '294247-01-10 04:00:54.775808'", timestamp),
+            ("timestamptz '294247-01-10 04:00:54.775808+00'", timestamp),
+            ("timestamp 'infinity'", infinite_timestamp),
+            ("timestamptz '-infinity'", infinite_timestamp),
+            ("interval '2562047:47:16.854776'", interval),
+            ("interval '-2562047:47:16.854776'", interval),
+            ("numeric '1e38'", "a value does not fit in decimal(76, 38)"),
+            ("numeric '-1e38'", "a value does not fit in decimal(76, 38)"),
+            ("numeric '1e-39'", "a value does not fit in decimal(76, 38)"),
+            ("numeric 'NaN'", "NaN does not fit in decimal(76, 38)"),
+            (
+                "'1e26'::numeric(100,50)",
+                "a value does not fit in decimal(76, 50)",
+            ),
+            (
+                "'1'::numeric(1000,500)",
+                "a value does not fit in decimal(76, 76)",
+            ),
+            (
+                "'1e-77'::numeric(1000,500)",
+                "a value does not fit in decimal(76, 76)",
+            ),
+            (
+                "ARRAY[ARRAY[1]]",
+                "arrays with more than one dimension are not supported",
+            ),
+            (
+                "ARRAY[1, 'NaN', NULL]::numeric[]",
+                "NaN does not fit in decimal(76, 38)",
+            ),
+            ("ARRAY[NULL, time '24:00:00']", "the time 24:00:00"),
+        ] {
+            let query = format!("SELECT {value} AS value");
+            let table = open("", Some(&query)).await.unwrap();
+            let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+            let expected = format!(r#"cannot decode column "value": {expected}"#);
+            assert!(error.contains(&expected), "{value}: {error}");
+        }
+    }
+
+    /// Values of unsupported types, and the text that a cast returns for them.
+    const CASTS: &[(&str, &str)] = &[
+        ("money '1234.5'", "$1,234.50"),
+        ("timetz '12:34:56.789+02'", "12:34:56.789+02"),
+        ("bit(3) '101'", "101"),
+        ("varbit '10101'", "10101"),
+        ("xml '<a b=\"1\">é</a>'", "<a b=\"1\">é</a>"),
+        ("oid '4294967295'", "4294967295"),
+        ("tsvector 'fat:2 cat:1'", "'cat':1 'fat':2"),
+        ("tsquery 'fat & cat'", "'fat' & 'cat'"),
+        ("int4range '(1,9]'", "[2,10)"),
+        (
+            "tstzrange '[2024-02-29 12:00+00,)'",
+            "[\"2024-02-29 12:00:00+00\",)",
+        ),
+        ("int4multirange '{[1,3),[5,8)}'", "{[1,3),[5,8)}"),
+        ("point '(1,2.5)'", "(1,2.5)"),
+        ("box '(3,4),(1,2)'", "(3,4),(1,2)"),
+        ("polygon '((0,0),(1,0),(1,1))'", "((0,0),(1,0),(1,1))"),
+        ("pg_lsn '16/B374D848'", "16/B374D848"),
+        ("\"char\" 'x'", "x"),
+        ("ROW(1, 'a b', NULL)", "(1,\"a b\",)"),
+        ("ARRAY[point '(1,2.5)', NULL]", "{\"(1,2.5)\",NULL}"),
+    ];
+
+    /// The same for the types of addresses. For a single address, the cast of an `inet` adds a prefix that
+    /// `psql` does not show, but the cast of an array does not.
+    const NETWORK_CASTS: &[(&str, &str)] = &[
+        ("inet '192.168.0.1'", "192.168.0.1/32"),
+        ("inet '192.168.0.1/24'", "192.168.0.1/24"),
+        ("inet '::ffff:1.2.3.4'", "::ffff:1.2.3.4/128"),
+        ("ARRAY[inet '192.168.0.1']", "{192.168.0.1}"),
+        ("cidr '10.0.0.0/8'", "10.0.0.0/8"),
+        ("macaddr '08-00-2B-01-02-03'", "08:00:2b:01:02:03"),
+        ("macaddr8 '08002b0102030405'", "08:00:2b:01:02:03:04:05"),
+    ];
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn the_cast_in_the_error_of_an_unsupported_type_returns_its_text() {
+        for (value, expected) in CASTS.iter().chain(NETWORK_CASTS) {
+            let query = format!("SELECT {value} AS value");
+            let error = message(open("", Some(&query)).await.expect_err(value));
+            let (_, cast) = error.rsplit_once("for example ").expect(value);
+
+            let query = format!("SELECT {cast} AS value FROM ({query}) AS sample");
+            let table = open("", Some(&query)).await.unwrap();
+            let batches = read(table, "SELECT * FROM data").await.unwrap();
+            assert_eq!(batches[0]["value"].as_string::<i32>().value(0), *expected);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
     async fn a_table_can_have_1600_columns_or_none() {
         let admin = create_schema("column_counts").await;
         let names = (1..=1600).map(|n| format!("c{n} int")).collect::<Vec<_>>();

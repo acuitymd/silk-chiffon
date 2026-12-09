@@ -245,7 +245,8 @@ fn postgres_types(columns: &[Column]) -> Vec<Type> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
+    use arrow_schema::extension::{Json, Uuid};
     use tokio::time::{sleep, timeout};
     use tokio_postgres::error::SqlState;
 
@@ -260,6 +261,13 @@ mod tests {
         let reference = reference("postgres", "127.0.0.1", &path, None);
         let session = Session::open(&reference, Some(PASSWORD), false, uncounted()).await?;
         describe(&session, &reference.source).await
+    }
+
+    async fn open_session() -> Session {
+        let reference = reference("postgres", "127.0.0.1", "", Some("SELECT 1"));
+        Session::open(&reference, Some(PASSWORD), false, uncounted())
+            .await
+            .unwrap()
     }
 
     async fn describe_query(query: &str) -> Result<DescribedSource> {
@@ -443,6 +451,155 @@ mod tests {
         ] {
             let error = format!("{:#}", described.err().unwrap());
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// Returns the Arrow field of a column with one of the server's own types, or `None` for a type that is
+    /// not supported. The types of `information_schema` are domains.
+    fn expected_field(type_name: &str) -> Option<Field> {
+        let field = |data_type| Field::new("value", data_type, true);
+        let data_type = match type_name {
+            "bool" => DataType::Boolean,
+            "int2" => DataType::Int16,
+            "int4" | "cardinal_number" => DataType::Int32,
+            "int8" => DataType::Int64,
+            "float4" => DataType::Float32,
+            "float8" => DataType::Float64,
+            "numeric" => DataType::Decimal256(76, 38),
+            "bytea" => DataType::Binary,
+            "text" | "varchar" | "bpchar" | "name" => DataType::Utf8,
+            "character_data" | "sql_identifier" | "yes_or_no" => DataType::Utf8,
+            "json" | "jsonb" => {
+                return Some(field(DataType::Utf8).with_extension_type(Json::default()));
+            }
+            "uuid" => return Some(field(DataType::FixedSizeBinary(16)).with_extension_type(Uuid)),
+            "date" => DataType::Date32,
+            "time" => DataType::Time64(TimeUnit::Microsecond),
+            "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
+            "timestamptz" | "time_stamp" => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+            }
+            "interval" => DataType::Interval(IntervalUnit::MonthDayNano),
+            // the catalogs use it for lists of column numbers, and it has the form of an `int2[]`
+            "int2vector" => DataType::new_list(DataType::Int16, true),
+            _ => return None,
+        };
+        Some(field(data_type))
+    }
+
+    async fn describe_again(session: &Session, query: &str) -> Result<DescribedSource> {
+        describe(session, &Source::Query(query.to_owned())).await
+    }
+
+    /// Checks that a column with this value is an error that names the column and `type_name`, and that
+    /// the cast in the error works.
+    async fn assert_unsupported(session: &Session, value: &str, type_name: &str) {
+        let query = format!(r#"SELECT {value} AS "the value""#);
+        let Err(error) = describe_again(session, &query).await else {
+            panic!("{type_name} is supported");
+        };
+        let error = format!("{error:#}");
+        let expected = format!(
+            "column \"the value\" has the unsupported type {type_name}; \
+             cast it in --postgres-query, for example "
+        );
+        let (_, cast) = error
+            .split_once(&expected)
+            .unwrap_or_else(|| panic!("{type_name}: {error}"));
+
+        let query = format!("SELECT {cast} AS value FROM ({query}) AS sample");
+        let described = describe_again(session, &query).await;
+        let described = described.unwrap_or_else(|error| panic!("{type_name}: {error:#}"));
+        assert_eq!(described.schema.field(0).data_type(), &DataType::Utf8);
+        let row = session.client.query_one(&query, &[]).await;
+        row.unwrap_or_else(|error| panic!("{type_name}: {error}"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn every_type_of_the_server_is_supported_or_an_error() {
+        let session = open_session().await;
+        // the list comes from the server, so that a type of a later version has to be an error too
+        let sql = "
+            SELECT
+                format('%I.%I', nspname, type.typname),
+                CASE nspname WHEN 'pg_catalog' THEN '' ELSE nspname || '.' END || type.typname,
+                coalesce(element.typname, type.typname)::text,
+                element.typname IS NOT NULL
+            FROM pg_catalog.pg_type AS type
+            JOIN pg_catalog.pg_namespace ON pg_namespace.oid = type.typnamespace
+            LEFT JOIN pg_catalog.pg_type AS element ON element.typarray = type.oid
+            WHERE nspname IN ('pg_catalog', 'information_schema')
+                AND type.typisdefined
+                AND type.typtype <> 'p'
+        ";
+        let rows = session.client.query(sql, &[]).await.unwrap();
+
+        let mut supported = 0;
+        for row in rows {
+            let [quoted_name, name, element] = [0, 1, 2].map(|index| row.get::<_, String>(index));
+            let value = format!("NULL::{quoted_name}");
+            let Some(mut expected) = expected_field(&element) else {
+                assert_unsupported(&session, &value, &name).await;
+                continue;
+            };
+            if row.get::<_, bool>(3) {
+                let item = expected.with_name(Field::LIST_FIELD_DEFAULT_NAME);
+                expected = Field::new_list("value", item, true);
+            }
+            let query = format!("SELECT {value} AS value");
+            let described = describe_again(&session, &query).await;
+            let described = described.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            assert_eq!(*described.schema, Schema::new(vec![expected]), "{name}");
+            supported += 1;
+        }
+        // 21 types of `pg_catalog`, 5 domains of `information_schema`, and their arrays
+        assert_eq!(supported, 52);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn unsupported_types_that_are_not_in_the_catalog_are_errors() {
+        let admin = create_schema("other_types").await;
+        let sql = "
+            CREATE TYPE address AS (street text, number int);
+            CREATE TYPE span AS RANGE (subtype = int);
+            CREATE DOMAIN place AS point;
+            CREATE TABLE orders (id int);
+            CREATE EXTENSION hstore;
+            CREATE EXTENSION citext;
+        ";
+        admin.batch_execute(sql).await.unwrap();
+
+        let session = open_session().await;
+        for (value, type_name) in [
+            ("NULL::other_types.address", "other_types.address"),
+            ("NULL::other_types.address[]", "other_types._address"),
+            ("NULL::other_types.span", "other_types.span"),
+            ("NULL::other_types.span[]", "other_types._span"),
+            (
+                "NULL::other_types.span_multirange",
+                "other_types.span_multirange",
+            ),
+            ("NULL::other_types.orders", "other_types.orders"),
+            // Postgres describes a domain as its base type, but not in an array
+            ("NULL::other_types.place", "point"),
+            ("NULL::other_types.place[]", "other_types._place"),
+            ("NULL::other_types.hstore", "other_types.hstore"),
+            ("NULL::other_types.hstore[]", "other_types._hstore"),
+            // pseudo-types, which only a query can return
+            ("ROW(1, 'a')", "record"),
+            ("ARRAY[ROW(1, 'a')]", "_record"),
+            ("pg_sleep(0)", "void"),
+        ] {
+            assert_unsupported(&session, value, type_name).await;
+        }
+
+        for (value, type_name) in [
+            ("NULL::other_types.citext", "other_types.citext"),
+            ("NULL::other_types.citext[]", "other_types._citext"),
+        ] {
+            assert_unsupported(&session, value, type_name).await;
         }
     }
 
