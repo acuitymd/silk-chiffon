@@ -981,9 +981,7 @@ pub(crate) struct TransformArgs {
 
     /// Embed metadata indicating that the file's data is sorted.
     ///
-    /// Requires --sort-by to be set. Each row group records its sort order, as Parquet defines it. The
-    /// file also records that all of its rows are in that order, which only silk-chiffon reads: it then
-    /// does not sort the file again for the same --sort-by.
+    /// Requires --sort-by to be set.
     #[arg(
         long,
         default_value_t = false,

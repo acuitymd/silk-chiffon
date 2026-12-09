@@ -1954,52 +1954,6 @@ fn test_a_sort_larger_than_the_memory_budget_spills_and_stays_sorted() {
 }
 
 #[test]
-fn a_parquet_file_that_we_sorted_is_not_sorted_again() {
-    use predicates::prelude::*;
-
-    let temp_dir = TempDir::new().unwrap();
-    let input = temp_dir.path().join("input.arrow");
-    let sorted = temp_dir.path().join("sorted.parquet");
-    let output = temp_dir.path().join("output.arrow");
-    let ints = |values: &[i32]| Arc::new(Int32Array::from(values.to_vec())) as ArrayRef;
-    // In row groups of three rows, a = 2 continues into the second row group, and b of the first one
-    // ends after b of the second one starts. Its min and max then can't show the order of the file.
-    let batch = RecordBatch::try_from_iter([
-        ("a", ints(&[3, 1, 2, 3, 1, 2])),
-        ("b", ints(&[2, 1, 8, 1, 2, 7])),
-    ])
-    .unwrap();
-    TestFile::write_arrow_batch(&input, &batch);
-
-    let transform = |from: &std::path::Path, to: &std::path::Path| {
-        let mut command = cargo::cargo_bin_cmd!("silk-chiffon");
-        command.args([
-            "transform",
-            "--from",
-            from.to_str().unwrap(),
-            "--to",
-            to.to_str().unwrap(),
-            "--sort-by",
-            "a,b",
-        ]);
-        command
-    };
-    transform(&input, &sorted)
-        .args(["--parquet-sorted-metadata", "--parquet-row-group-size", "3"])
-        .assert()
-        .success();
-    transform(&sorted, &output)
-        .arg("--explain-analyze")
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("SortExec").not());
-
-    let batches = TestFile::read_arrow(&output);
-    assert_eq!(TestExtract::i32_all(&batches, "a"), vec![1, 1, 2, 2, 3, 3]);
-    assert_eq!(TestExtract::i32_all(&batches, "b"), vec![1, 2, 7, 8, 1, 2]);
-}
-
-#[test]
 fn test_the_datafusion_sort_engine_sorts_the_same_rows() {
     use predicates::prelude::*;
 

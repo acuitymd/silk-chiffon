@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     BloomFilterPolicy, ColumnEncoding, Compression, DictionaryMode, DictionaryPolicy, Encoding,
-    Statistics, WriterVersion, file_order,
+    Statistics, WriterVersion,
 };
 use silk_chiffon_core::{
     DataSink, NullPlacement, OpenSinkMode, SinkBinding, SinkBindingConfig, SinkCompletion,
@@ -376,13 +376,11 @@ impl Sink {
             &options.column_encodings,
         );
 
-        let (writer_builder, file_order) =
+        writer_builder =
             Self::apply_sort_metadata(&options.output_ordering, writer_builder, schema)?;
-        let mut metadata = output_metadata(options).unwrap_or_default();
-        metadata.extend(file_order);
 
         let props = writer_builder
-            .set_key_value_metadata((!metadata.is_empty()).then_some(metadata))
+            .set_key_value_metadata(output_metadata(options))
             .build();
 
         let (
@@ -562,19 +560,16 @@ impl Sink {
         }
     }
 
-    /// Sets the sort order of each row group, and returns the metadata that says that the whole file
-    /// has that order. See [`file_order`].
     fn apply_sort_metadata(
         output_ordering: &[SortColumn],
         builder: WriterPropertiesBuilder,
         schema: &SchemaRef,
-    ) -> Result<(WriterPropertiesBuilder, Option<KeyValue>)> {
+    ) -> Result<WriterPropertiesBuilder> {
         if output_ordering.is_empty() {
-            return Ok((builder, None));
+            return Ok(builder);
         }
 
         let mut sorting_columns = Vec::new();
-        let mut file_order = Vec::new();
         let leaf_columns = parquet_schema(schema)?;
 
         for sort_col in output_ordering {
@@ -592,32 +587,17 @@ impl Sink {
             };
 
             let descending = sort_col.direction() == SortDirection::Descending;
-            let nulls_first = sort_col.null_placement() == NullPlacement::First;
 
             sorting_columns.push(SortingColumn {
                 column_idx: i32::try_from(leaf_idx)
                     .map_err(|_| anyhow!("Column index out of range"))?,
                 descending,
-                nulls_first,
-            });
-            file_order.push(file_order::SortedColumn {
-                column: sort_col.name().to_owned(),
-                descending,
-                nulls_first,
+                nulls_first: sort_col.null_placement() == NullPlacement::First,
             });
         }
 
-        if sorting_columns.is_empty() {
-            return Ok((builder, None));
-        }
-        let file_order = KeyValue {
-            key: file_order::KEY.to_owned(),
-            value: Some(serde_json::to_string(&file_order)?),
-        };
-        Ok((
-            builder.set_sorting_columns(Some(sorting_columns)),
-            Some(file_order),
-        ))
+        let sorting_columns = (!sorting_columns.is_empty()).then_some(sorting_columns);
+        Ok(builder.set_sorting_columns(sorting_columns))
     }
 }
 

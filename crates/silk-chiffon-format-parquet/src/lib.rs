@@ -12,7 +12,6 @@
 
 mod args;
 mod detection;
-mod file_order;
 mod input;
 mod inspection;
 mod output;
