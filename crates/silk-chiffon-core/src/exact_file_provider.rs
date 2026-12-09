@@ -13,7 +13,7 @@ use datafusion::{
     },
     execution::object_store::ObjectStoreUrl,
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
-    physical_expr::LexOrdering,
+    physical_expr::{LexOrdering, PhysicalSortExpr, expressions::lit},
     physical_expr_adapter::PhysicalExprAdapterFactory,
     physical_plan::ExecutionPlan,
 };
@@ -178,12 +178,19 @@ impl TableProvider for ExactFileTableProvider {
         let source = self
             .format
             .file_source(TableSchema::from(Arc::clone(&self.schema)));
+        let mut output_ordering = self.output_ordering.clone();
+        if output_ordering.is_empty() && state.config().target_partitions() == 1 {
+            // `--preserve-input-order` reads with one partition. Vortex still returns chunks in the order
+            // in which they are ready, unless the scan has an ordering. Any rows are in order by a
+            // constant, so this asks for the order of the file and claims nothing about the values.
+            output_ordering.push([PhysicalSortExpr::new_default(lit(true))].into());
+        }
         let config = FileScanConfigBuilder::new(self.object_store_url.clone(), source)
             .with_file_group(self.files.clone().into())
             .with_statistics(self.statistics.clone())
             .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(limit)
-            .with_output_ordering(self.output_ordering.clone())
+            .with_output_ordering(output_ordering)
             .with_expr_adapter(self.expression_adapter_factory.clone())
             .build();
         self.format.create_physical_plan(state, config).await

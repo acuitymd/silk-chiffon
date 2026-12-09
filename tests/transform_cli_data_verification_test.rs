@@ -1,7 +1,8 @@
-use arrow::array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, ListArray, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 use assert_cmd::cargo;
 use datafusion::prelude::*;
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use silk_chiffon_test_support::{TestBatch, TestExtract, TestFile};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -2256,4 +2257,41 @@ fn test_nosort_evict_partitioned_output() {
         "the template should render the reopened partition's next file number"
     );
     assert!(output_dir.join("b_1.parquet").exists());
+}
+
+#[test]
+fn preserving_the_input_order_keeps_the_order_of_a_vortex_file() {
+    // The file has a chunk of 32,768 rows and a smaller one, which is ready first. This needs the
+    // command, because a test has only one thread to read them.
+    const ROWS: i32 = 50_000;
+    let temp_dir = TempDir::new().unwrap();
+    let arrow = temp_dir.path().join("input.arrow");
+    let vortex = temp_dir.path().join("input.vortex");
+    let output = temp_dir.path().join("output.arrow");
+    let mut rng = SmallRng::seed_from_u64(1);
+    let lists = (0..ROWS).map(|_| Some([rng.random::<f64>(), rng.random()].map(Some)));
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..ROWS)) as ArrayRef,
+        ),
+        (
+            "values",
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(lists)),
+        ),
+    ])
+    .unwrap();
+    TestFile::write_arrow_batch(&arrow, &batch);
+
+    for (from, to) in [(&arrow, &vortex), (&vortex, &output)] {
+        cargo::cargo_bin_cmd!("silk-chiffon")
+            .args(["transform", "--preserve-input-order"])
+            .args(["--from", from.to_str().unwrap()])
+            .args(["--to", to.to_str().unwrap()])
+            .assert()
+            .success();
+    }
+
+    let ids = TestExtract::i32_all(&TestFile::read_arrow(&output), "id");
+    assert!(ids.into_iter().eq(0..ROWS), "the rows are in another order");
 }
