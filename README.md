@@ -261,9 +261,11 @@ A column of any other type is an error before the first row is read. Cast it in 
 
 **Decimals for DuckDB and Polars.** `sum` and `avg` of a `numeric` have no declared precision, so they become `Decimal256(76,38)`. DuckDB 2.0.1 reads a Parquet decimal with more than 38 digits as `DOUBLE`, and Polars 2.2.0 cannot read it. Cast the column to a smaller precision, as `sum(total)::numeric(18,2)` does in the example at the top of this section.
 
+If you need more than 38 digits in a file for DuckDB, add `--parquet-bloom-all-off`. DuckDB 2.0.1 otherwise misses rows when a query compares such a column with `=`.
+
 Polars 2.2.0 also cannot read the delta encoding that silk-chiffon uses by default for `uuid` columns and for decimals with 19 to 38 digits, unless the column has a dictionary. Add `--parquet-encoding plain` for those.
 
-**Unusual precisions.** If the scale is negative or above the precision, the decimal is wide enough for every value, so `numeric(5,-2)` becomes `Decimal128(7,0)`. A `numeric` with more than 76 digits becomes `Decimal256(76,s)`, where `s` is at most 76, and a value that does not fit is an error.
+**Unusual precisions.** If the scale is negative or above the precision, the decimal is wide enough for every value, so `numeric(5,-2)` becomes `Decimal128(7,0)`. A `numeric` with more than 76 digits becomes `Decimal256(76,s)`, where `s` is at most 76, and a value that does not fit is an error. Postgres does not report the precision of a domain inside an array, so the items of such an array become `Decimal256(76,38)`.
 
 **Text instead of `uuid`, `json`, `jsonb`, or `interval`.** Cast the columns in Postgres:
 
