@@ -106,6 +106,15 @@ impl Interrupt {
         Box::pin(RecordBatchStreamAdapter::new(schema, batches))
     }
 
+    /// Fails if a signal arrived after the stream ended. The outputs had all their rows by then, so
+    /// they completed and stay, but a shell script that runs the transform still has to see that it
+    /// was interrupted, or it carries on.
+    pub(crate) fn after_writing(&self) -> anyhow::Result<()> {
+        self.signal
+            .get()
+            .map_or(Ok(()), |&interrupted| Err(interrupted.into()))
+    }
+
     fn signal(&self) -> Interrupted {
         *self
             .signal

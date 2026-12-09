@@ -343,7 +343,7 @@ async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> 
                 if let Some(analysis) = analysis {
                     analysis.print();
                 }
-                return Ok(());
+                return interrupt.after_writing();
             }
             Some(crate::registration::OutputSchemeOwner::FileOutput) => {}
             None => anyhow::bail!("unsupported output scheme {scheme:?}"),
@@ -446,7 +446,7 @@ async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> 
         analysis.print();
     }
 
-    Ok(())
+    interrupt.after_writing()
 }
 
 /// The columns a sort names. A name that is a column exactly is taken as it
