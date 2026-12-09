@@ -111,14 +111,18 @@ pub fn redact_passwords(location: &str) -> String {
     let Ok(mut url) = Url::parse(location) else {
         // nothing says where the password of an invalid URL is, so print only the scheme
         return match location.split_once("://") {
-            Some((scheme, rest)) if rest.contains(':') || rest.contains("password") => {
+            Some((scheme, rest))
+                if rest.contains(':') || rest.to_ascii_lowercase().contains("password") =>
+            {
                 format!("{scheme}:{REDACTED}")
             }
             _ => location.to_owned(),
         };
     };
     let in_user_part = url.password().is_some();
-    let in_query = url.query_pairs().any(|(name, _)| name == "password");
+    let in_query = url
+        .query_pairs()
+        .any(|(name, _)| name.eq_ignore_ascii_case("password"));
     if !in_user_part && !in_query {
         return location.to_owned();
     }
