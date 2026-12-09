@@ -424,7 +424,11 @@ fn values_without_an_exact_arrow_equivalent_are_errors() {
         ("late_timestamp", Type::TIMESTAMP, timestamp),
         ("end_of_day", Type::TIME, time),
         ("long_interval", Type::INTERVAL, interval),
-        ("infinite_interval", Type::INTERVAL, interval),
+        (
+            "infinite_interval",
+            Type::INTERVAL,
+            "an infinite interval has no Arrow equivalent",
+        ),
         ("matrix", Type::INT4_ARRAY, dimensions),
     ];
 

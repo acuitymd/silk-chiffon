@@ -115,13 +115,20 @@ fn timestamp(field: &[u8]) -> Result<i64, FieldError> {
 
 fn interval(field: &[u8]) -> Result<IntervalMonthDayNano, FieldError> {
     let field: &[u8; 16] = field.try_into()?;
-    let nanoseconds = int8_from_sql(&field[..8])?
-        .checked_mul(1_000)
-        // an infinite interval has i64::MIN or i64::MAX microseconds, so it fails here too
-        .ok_or("an interval is outside Arrow's range")?;
+    let microseconds = int8_from_sql(&field[..8])?;
     let days = int4_from_sql(&field[8..12])?;
     let months = int4_from_sql(&field[12..])?;
-    Ok(IntervalMonthDayNano::new(months, days, nanoseconds))
+    match (months, days, microseconds) {
+        (i32::MIN, i32::MIN, i64::MIN) | (i32::MAX, i32::MAX, i64::MAX) => {
+            Err("an infinite interval has no Arrow equivalent".into())
+        }
+        _ => {
+            let nanoseconds = microseconds
+                .checked_mul(1_000)
+                .ok_or("an interval is outside Arrow's range")?;
+            Ok(IntervalMonthDayNano::new(months, days, nanoseconds))
+        }
+    }
 }
 
 fn jsonb(field: &[u8]) -> Result<&str, FieldError> {
