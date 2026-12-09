@@ -909,7 +909,7 @@ async fn a_server_error_after_many_rows_fails_the_command() {
     let directory = TempDir::new().unwrap();
     let output = directory.path().join("output.parquet");
     let query = "SELECT 1 / (100000 - id) AS id FROM generate_series(1, 100000) AS id";
-    silk_chiffon()
+    let failure = silk_chiffon()
         .args(["transform", "--from", &url("postgres")])
         .args(["--postgres-query", query])
         .arg("--to")
@@ -917,6 +917,12 @@ async fn a_server_error_after_many_rows_fails_the_command() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("division by zero"));
+    let stderr = String::from_utf8_lossy(&failure.get_output().stderr);
+    assert_eq!(
+        stderr.matches("cannot read from Postgres").count(),
+        1,
+        "{stderr}"
+    );
     assert!(!output.exists());
 }
 

@@ -535,10 +535,7 @@ async fn test_partition_targets_are_not_rewritten_after_a_session_collision() {
     .await;
 
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("already claimed by this storage session")
+        format!("{:#}", result.unwrap_err()).contains("already claimed by this storage session")
     );
     assert!(!temp_dir.path().join("same_1.arrow").exists());
 }
@@ -753,7 +750,7 @@ async fn test_transform_partition_with_overwrite() {
     .await;
 
     assert!(result.is_err());
-    assert!(result.unwrap_err().to_string().contains("already exists"));
+    assert!(format!("{:#}", result.unwrap_err()).contains("already exists"));
 
     run_transform(TestTransformCommand {
         from: Some(input.to_string_lossy().to_string()),

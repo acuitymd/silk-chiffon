@@ -363,9 +363,8 @@ impl fmt::Display for FileOutputFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "file output failed after {} completed output(s): {:#}",
-            self.report.outputs().len(),
-            self.primary
+            "file output failed after {} completed output(s)",
+            self.report.outputs().len()
         )
     }
 }
@@ -1113,7 +1112,7 @@ mod tests {
 
         assert_eq!(aborts.load(Ordering::SeqCst), 1);
         assert!(failure.report().outputs().is_empty());
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(message.contains("primary write failure"), "{message}");
         assert!(message.contains("cleanup failure"), "{message}");
     }
@@ -1231,7 +1230,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"
@@ -1281,11 +1280,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            failure
-                .to_string()
-                .contains("scripted open failure for b.arrow")
-        );
+        assert!(format!("{:#}", failure.primary).contains("scripted open failure for b.arrow"));
         assert!(failure.report().outputs().is_empty());
         let state = state.lock().unwrap();
         assert_eq!(state.active, 0);
@@ -1321,7 +1316,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"

@@ -1,5 +1,7 @@
 use std::{
-    io::{self, Write},
+    backtrace::BacktraceStatus,
+    fmt::Write as _,
+    io::{self, Write as _},
     process::ExitCode,
     sync::mpsc,
     thread,
@@ -26,13 +28,13 @@ fn main() -> ExitCode {
         // Give stderr a chance to drain without letting it prevent exit by signal.
         let (reported, done) = mpsc::channel();
         let _ = thread::Builder::new().spawn(move || {
-            let _ = writeln!(io::stderr().lock(), "Error: {error:?}");
+            let _ = writeln!(io::stderr().lock(), "Error: {}", report(&error));
             let _ = reported.send(());
         });
         let _ = done.recv_timeout(Duration::from_millis(250));
         interrupted.raise();
     }
-    eprintln!("Error: {error:?}");
+    eprintln!("Error: {}", report(&error));
     ExitCode::FAILURE
 }
 
@@ -55,6 +57,47 @@ fn run() -> Result<()> {
     let runtime = builder.build()?;
 
     runtime.block_on(cli.command.execute())
+}
+
+/// Formats an error as anyhow's `Debug` does, without the causes whose message is already the end of
+/// the message before them.
+///
+/// DataFusion's errors, the local object store's, and others write their source's message into their
+/// own and still return the source, so anyhow would print it again.
+fn report(error: &anyhow::Error) -> String {
+    let mut report = error.to_string();
+    let mut causes = Vec::new();
+    let mut previous = report.clone();
+    for cause in error.chain().skip(1) {
+        let message = cause.to_string();
+        if !previous.ends_with(&message) {
+            causes.push(message.clone());
+        }
+        previous = message;
+    }
+    if let [cause] = causes.as_slice() {
+        write!(
+            report,
+            "\n\nCaused by:\n    {}",
+            cause.replace('\n', "\n    ")
+        )
+        .unwrap();
+    } else if !causes.is_empty() {
+        report.push_str("\n\nCaused by:");
+        for (number, cause) in causes.iter().enumerate() {
+            write!(
+                report,
+                "\n{number:>5}: {}",
+                cause.replace('\n', "\n       ")
+            )
+            .unwrap();
+        }
+    }
+    let backtrace = error.backtrace();
+    if backtrace.status() == BacktraceStatus::Captured {
+        write!(report, "\n\nStack backtrace:\n{backtrace}").unwrap();
+    }
+    report
 }
 
 /// Raises the soft limit on open files to the hard limit, leaving it as it is
