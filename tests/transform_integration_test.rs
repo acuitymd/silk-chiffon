@@ -4192,8 +4192,15 @@ async fn parquet_input_keeps_nan_in_a_column_where_every_other_value_is_equal() 
 
     let largest =
         "SELECT max(half) AS half, max(single) AS single, max(double) AS double FROM data";
+    // NaN is larger than every number
+    let filter =
+        "SELECT half, single, double FROM data WHERE half > 1 AND single > 1 AND double > 1";
     let nan = batch.slice(1, 1).project(&[0, 1, 2]).unwrap();
-    for (query, expected) in [(None, batch), (Some(largest), nan)] {
+    for (query, expected) in [
+        (None, batch),
+        (Some(largest), nan.clone()),
+        (Some(filter), nan),
+    ] {
         run_transform(TestTransformCommand {
             from: Some(path(&parquet)),
             to: Some(path(&output)),
@@ -4208,4 +4215,39 @@ async fn parquet_input_keeps_nan_in_a_column_where_every_other_value_is_equal() 
         // arrays with the same NaN are equal
         assert_eq!(actual.columns(), expected.columns(), "{query:?}");
     }
+}
+
+#[tokio::test]
+async fn sorting_several_sorted_parquet_files_puts_nan_last() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = |name: &str| temp_dir.path().join(name).to_string_lossy().to_string();
+    for (name, values) in [("a", [1.0, f64::NAN]), ("b", [2.0, 3.0])] {
+        let arrow = path(&format!("{name}.arrow"));
+        let values = Arc::new(Float64Array::from(values.to_vec())) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        TestFile::write_arrow_batch(Path::new(&arrow), &batch);
+        run_transform(TestTransformCommand {
+            from: Some(arrow),
+            to: Some(path(&format!("{name}.parquet"))),
+            sort_by: Some("value".to_owned()),
+            ..transform_defaults_with(["--parquet-sorted-metadata"])
+        })
+        .await
+        .unwrap();
+    }
+
+    let output = path("output.arrow");
+    run_transform(TestTransformCommand {
+        patterns: vec![path("*.parquet")],
+        to: Some(output.clone()),
+        sort_by: Some("value".to_owned()),
+        ..transform_defaults()
+    })
+    .await
+    .unwrap();
+
+    let batches = TestFile::read_arrow_auto(Path::new(&output));
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let expected = Float64Array::from(vec![1.0, 2.0, 3.0, f64::NAN]);
+    assert_eq!(actual["value"].as_ref(), &expected as &dyn Array);
 }
