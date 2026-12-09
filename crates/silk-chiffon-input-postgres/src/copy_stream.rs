@@ -6,10 +6,11 @@ use anyhow::{Context, Result};
 use futures::TryStreamExt;
 use tokio_postgres::{
     binary_copy::{BinaryCopyOutRow, BinaryCopyOutStream},
+    error::SqlState,
     types::{FromSql, Type},
 };
 
-use crate::session::Session;
+use crate::session::{Session, sql_state};
 
 /// A running COPY, which is canceled if it is dropped before the server completed it.
 pub(crate) struct CopyRows {
@@ -64,14 +65,16 @@ impl CopyRows {
             .session
             .run(self.session.client.batch_execute("SELECT 1"))
             .await;
-        answer.with_context(|| {
-            if self.session.client.is_closed() {
-                // such as after `idle_in_transaction_session_timeout`, while the rows were written
-                "Postgres closed the connection after the last row"
-            } else {
-                "Postgres did not complete the COPY"
-            }
-        })?;
+        if let Err(error) = answer {
+            // this timeout ends only a session that waits, here while the rows are written
+            let context =
+                if sql_state(&error) == Some(&SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT) {
+                    "Postgres closed the connection after the COPY"
+                } else {
+                    "Postgres did not complete the COPY"
+                };
+            return Err(error.context(context));
+        }
         self.completed = true;
         Ok(None)
     }

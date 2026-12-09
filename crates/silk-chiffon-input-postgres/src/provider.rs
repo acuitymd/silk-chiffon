@@ -2221,6 +2221,45 @@ mod tests {
         }
     }
 
+    /// Forwards one connection to the server, and holds back a message of the client that contains
+    /// `held` until `delay` has passed.
+    async fn hold_back(held: &[u8], delay: Duration, client: &mut TcpStream, server_port: u16) {
+        let mut server = TcpStream::connect(("127.0.0.1", server_port))
+            .await
+            .unwrap();
+        let (mut from_server, mut to_server) = server.split();
+        let (mut from_client, mut to_client) = client.split();
+        let forward_requests = async {
+            let mut received = Vec::new();
+            loop {
+                received.clear();
+                if from_client.read_buf(&mut received).await.unwrap() == 0 {
+                    return;
+                }
+                if received.windows(held.len()).any(|bytes| bytes == held) {
+                    sleep(delay).await;
+                }
+                if to_server.write_all(&received).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let forward_rows = async {
+            let mut received = Vec::new();
+            loop {
+                received.clear();
+                if from_server.read_buf(&mut received).await.unwrap() == 0 {
+                    return;
+                }
+                to_client.write_all(&received).await.unwrap();
+            }
+        };
+        tokio::select! {
+            () = forward_requests => {}
+            () = forward_rows => {}
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
     async fn a_connection_that_closes_during_a_copy_is_an_error() {
@@ -2248,5 +2287,28 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             proxy.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_session_that_times_out_after_its_copy_says_so() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let query = Some("SELECT id FROM generate_series(1, 3) AS id");
+        let options = "?options=-c%20idle_in_transaction_session_timeout%3D1000";
+        let mut reference = reference("postgres", "127.0.0.1", options, query);
+        let server_port = reference.port;
+        reference.port = proxy.local_addr().unwrap().port();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            // the statement that follows the COPY
+            let check = b"SELECT 1\0";
+            hold_back(check, Duration::from_secs(3), &mut client, server_port).await;
+        });
+
+        let table = open_reference(reference).await.unwrap();
+        let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+        let expected = "Postgres closed the connection after the COPY";
+        assert!(error.contains(expected), "{error}");
+        proxy.await.unwrap();
     }
 }
