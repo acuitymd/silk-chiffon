@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
     catalog::TableProvider,
-    common::Statistics,
+    common::{Statistics, stats::Precision},
     datasource::{file_format::FileFormat, listing::PartitionedFile},
     physical_expr::LexOrdering,
     physical_expr_adapter::{
@@ -68,7 +68,7 @@ impl FileInputGroup {
                         .expect("registered input files retain their canonical URL")
                         .url()
                         .clone();
-                    let meta = format
+                    let mut meta = format
                         .infer_stats_and_ordering(
                             &state,
                             &store,
@@ -81,6 +81,7 @@ impl FileInputGroup {
                                 "while reading file metadata for {canonical_url}: {source}"
                             ))
                         })?;
+                    mark_float_bounds_inexact(&mut meta.statistics);
                     // Empty files never reach the physical adapter, so they
                     // must also be checked during metadata preparation.
                     let physical_schema = format
@@ -129,6 +130,27 @@ impl FileInputGroup {
             .expression_adapter_factory(Arc::new(StrictPhysicalExprAdapterFactory))
             .build()
             .map_err(Into::into)
+    }
+}
+
+/// Marks the smallest and largest values of float columns as estimates.
+///
+/// Parquet leaves NaN out of them. If both are exact and equal, DataFusion returns that value for every
+/// row and does not read the column, and it takes an exact largest value as the result of `max`. Either
+/// way, a NaN would be lost. See <https://github.com/apache/datafusion/issues/26490>.
+fn mark_float_bounds_inexact(statistics: &mut Statistics) {
+    let is_float = |data_type: &DataType| match data_type {
+        DataType::Dictionary(_, values) => values.is_floating(),
+        _ => data_type.is_floating(),
+    };
+    for column in &mut statistics.column_statistics {
+        for bound in [&mut column.min_value, &mut column.max_value] {
+            if let Precision::Exact(value) = bound
+                && is_float(&value.data_type())
+            {
+                *bound = Precision::Inexact(value.clone());
+            }
+        }
     }
 }
 

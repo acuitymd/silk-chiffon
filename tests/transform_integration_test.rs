@@ -1,10 +1,15 @@
-use arrow::array::{Array, Int32Array, Int64Array, NullArray, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{
+    Array, ArrayRef, DictionaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, NullArray, RecordBatch, StringArray,
+};
+use arrow::compute::concat_batches;
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type, Schema};
 use camino::Utf8PathBuf;
 use silk_chiffon::{Cli, Command};
 use silk_chiffon_core::{PresentationMode, QueryDialect};
 use silk_chiffon_test_support::{TestBatch, TestExtract, TestFile};
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -4144,5 +4149,63 @@ async fn sorted_output_is_byte_identical_across_input_batching_and_partitions() 
             outputs[0].len(),
             outputs[1].len()
         );
+    }
+}
+
+#[tokio::test]
+async fn parquet_input_keeps_nan_in_a_column_where_every_other_value_is_equal() {
+    type Half = <Float16Type as ArrowPrimitiveType>::Native;
+    let temp_dir = TempDir::new().unwrap();
+    let arrow = temp_dir.path().join("input.arrow");
+    let parquet = temp_dir.path().join("input.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let dictionary = DictionaryArray::new(
+        Int32Array::from(vec![0, 1, 0]),
+        Arc::new(Float64Array::from(vec![1.0, f64::NAN])),
+    );
+    let batch = RecordBatch::try_from_iter([
+        (
+            "half",
+            Arc::new(Float16Array::from(vec![Half::ONE, Half::NAN, Half::ONE])) as ArrayRef,
+        ),
+        (
+            "single",
+            Arc::new(Float32Array::from(vec![1.0, f32::NAN, 1.0])),
+        ),
+        (
+            "double",
+            Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0])),
+        ),
+        ("dictionary", Arc::new(dictionary)),
+    ])
+    .unwrap();
+    TestFile::write_arrow_batch(&arrow, &batch);
+    let path = |path: &Path| path.to_string_lossy().to_string();
+    run_transform(TestTransformCommand {
+        from: Some(path(&arrow)),
+        to: Some(path(&parquet)),
+        // keeps the dictionary
+        ..transform_defaults_with(["--parquet-arrow-metadata"])
+    })
+    .await
+    .unwrap();
+
+    let largest =
+        "SELECT max(half) AS half, max(single) AS single, max(double) AS double FROM data";
+    let nan = batch.slice(1, 1).project(&[0, 1, 2]).unwrap();
+    for (query, expected) in [(None, batch), (Some(largest), nan)] {
+        run_transform(TestTransformCommand {
+            from: Some(path(&parquet)),
+            to: Some(path(&output)),
+            query: query.map(str::to_owned),
+            overwrite: true,
+            ..transform_defaults()
+        })
+        .await
+        .unwrap();
+        let batches = TestFile::read_arrow_auto(&output);
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        // arrays with the same NaN are equal
+        assert_eq!(actual.columns(), expected.columns(), "{query:?}");
     }
 }
