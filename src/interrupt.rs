@@ -1,0 +1,194 @@
+//! Lets SIGINT and SIGTERM stop a transform the way an error does, so that it removes the outputs it
+//! has not finished.
+
+use std::{
+    future::pending,
+    io,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use datafusion::{
+    error::DataFusionError, execution::SendableRecordBatchStream,
+    physical_plan::stream::RecordBatchStreamAdapter,
+};
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+/// The signal that stopped a command.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("interrupted by {name}")]
+pub struct Interrupted {
+    name: &'static str,
+    exit_code: u8,
+}
+
+impl Interrupted {
+    #[cfg(unix)]
+    fn new(name: &'static str, number: libc::c_int) -> Self {
+        // what a shell reports for a command that a signal ended
+        let exit_code = u8::try_from(128 + number).expect("SIGINT and SIGTERM are below 128");
+        Self { name, exit_code }
+    }
+
+    /// 128 plus the number of the signal.
+    pub fn exit_code(self) -> u8 {
+        self.exit_code
+    }
+}
+
+/// Listens for SIGINT and SIGTERM until the process ends. The first one stops the transform, and a
+/// second one ends the process at once.
+#[derive(Clone, Default)]
+pub(crate) struct Interrupt {
+    signal: Arc<OnceLock<Interrupted>>,
+    received: CancellationToken,
+    /// Set when the transform starts writing. Until then, dropping it leaves nothing behind.
+    writing: Arc<AtomicBool>,
+}
+
+impl Interrupt {
+    pub(crate) fn listen() -> io::Result<Self> {
+        let interrupt = Self::default();
+        let mut signals = Signals::listen()?;
+        let listener = interrupt.clone();
+        tokio::spawn(async move {
+            let first = signals.next().await;
+            listener
+                .signal
+                .set(first)
+                .expect("only the listener sets the signal");
+            listener.received.cancel();
+            let second = signals.next().await;
+            eprintln!("Error: {second} again, so the unfinished outputs were not removed");
+            std::process::exit(second.exit_code().into());
+        });
+        Ok(interrupt)
+    }
+
+    /// Returns the signal if it arrives before the transform starts writing. Once it writes, only
+    /// the stream from [`Self::stop`] reports a signal.
+    pub(crate) async fn before_writing(&self) -> Interrupted {
+        self.received.cancelled().await;
+        if self.writing.load(Ordering::Relaxed) {
+            pending::<()>().await;
+        }
+        self.signal()
+    }
+
+    /// Makes the stream fail when a signal arrives, so that the writers abort the outputs they have
+    /// not finished.
+    pub(crate) fn stop(&self, stream: SendableRecordBatchStream) -> SendableRecordBatchStream {
+        self.writing.store(true, Ordering::Relaxed);
+        let schema = stream.schema();
+        let interrupt = self.clone();
+        let batches = futures::stream::unfold(Some(stream), move |stream| {
+            let interrupt = interrupt.clone();
+            async move {
+                let mut stream = stream?;
+                tokio::select! {
+                    biased;
+                    () = interrupt.received.cancelled() => {
+                        let error = DataFusionError::External(Box::new(interrupt.signal()));
+                        Some((Err(error), None))
+                    }
+                    batch = stream.next() => batch.map(|batch| (batch, Some(stream))),
+                }
+            }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, batches))
+    }
+
+    fn signal(&self) -> Interrupted {
+        *self
+            .signal
+            .get()
+            .expect("the listener sets the signal before it cancels")
+    }
+}
+
+#[cfg(unix)]
+use unix::Signals;
+
+#[cfg(unix)]
+mod unix {
+    use std::{future::pending, io, ptr};
+
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    use super::Interrupted;
+
+    /// SIGINT and SIGTERM, except a signal that the process ignores.
+    pub(super) struct Signals {
+        interrupt: Option<Signal>,
+        terminate: Option<Signal>,
+    }
+
+    impl Signals {
+        pub(super) fn listen() -> io::Result<Self> {
+            Ok(Self {
+                interrupt: listen(libc::SIGINT, SignalKind::interrupt())?,
+                terminate: listen(libc::SIGTERM, SignalKind::terminate())?,
+            })
+        }
+
+        pub(super) async fn next(&mut self) -> Interrupted {
+            tokio::select! {
+                Some(()) = receive(&mut self.interrupt) => Interrupted::new("SIGINT", libc::SIGINT),
+                Some(()) = receive(&mut self.terminate) => Interrupted::new("SIGTERM", libc::SIGTERM),
+                else => pending().await,
+            }
+        }
+    }
+
+    async fn receive(signal: &mut Option<Signal>) -> Option<()> {
+        match signal {
+            Some(signal) => signal.recv().await,
+            None => pending().await,
+        }
+    }
+
+    /// Returns `None` for a signal that the process ignores, as a command that a shell script runs
+    /// in the background ignores SIGINT.
+    fn listen(number: libc::c_int, kind: SignalKind) -> io::Result<Option<Signal>> {
+        if is_ignored(number) {
+            return Ok(None);
+        }
+        signal(kind).map(Some)
+    }
+
+    fn is_ignored(number: libc::c_int) -> bool {
+        // SAFETY: a zeroed `sigaction` is a valid value, and with a null new action the call only
+        // writes the current action into it
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(number, ptr::null(), &raw mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+        }
+    }
+}
+
+#[cfg(not(unix))]
+use other::Signals;
+
+#[cfg(not(unix))]
+mod other {
+    use std::{future::pending, io};
+
+    use super::Interrupted;
+
+    /// Nothing, so that a signal ends the process as it did before.
+    pub(super) struct Signals;
+
+    impl Signals {
+        pub(super) fn listen() -> io::Result<Self> {
+            Ok(Self)
+        }
+
+        pub(super) async fn next(&mut self) -> Interrupted {
+            pending().await
+        }
+    }
+}

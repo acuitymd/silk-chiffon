@@ -80,11 +80,12 @@ strum_macros = "^0.28.0"
 sysinfo = "^0.40.4"
 tabled = { version = "^0.22.0", features = ["ansi"] }
 thiserror.workspace = true
-tokio = { version = "^1.54.1", features = ["rt-multi-thread", "macros", "io-util", "fs", "sync"] }
+tokio = { version = "^1.54.1", features = ["rt-multi-thread", "macros", "io-util", "fs", "sync", "signal"] }
 tokio-util.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc = "^0.2.191"
 rustix = { version = "^1.1.6", features = ["process"] }
 
 [build-dependencies]

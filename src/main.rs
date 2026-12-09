@@ -1,11 +1,26 @@
+use std::process::ExitCode;
+
 use anyhow::Result;
 use mimalloc::MiMalloc;
-use silk_chiffon::{Cli, Command};
+use silk_chiffon::{Cli, Command, Interrupted};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    let Err(error) = run() else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {error:?}");
+    let interrupted = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Interrupted>());
+    interrupted.map_or(ExitCode::FAILURE, |interrupted| {
+        ExitCode::from(interrupted.exit_code())
+    })
+}
+
+fn run() -> Result<()> {
     #[cfg(unix)]
     raise_open_file_limit();
 

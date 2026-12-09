@@ -212,6 +212,12 @@ Each digest of a file is computed in write order on one core at a time, and the 
 
 With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB. Both runs used `--to-many`, and no `--to` run was measured.
 
+### Stop a transform
+
+SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. It removes the files it has not finished, such as the `<file>#1` file that a local output writes before it renames it, and aborts their multipart uploads to cloud storage. Then it exits with status 130 for SIGINT or 143 for SIGTERM. Files that completed before the signal stay, and `--list-outputs` names them.
+
+A second signal ends the process at once, and leaves whatever has not been removed yet. A signal that was ignored when the transform started stays ignored, as SIGINT is for a command that a shell script runs in the background. `inspect` and `detect` stop at once on either signal.
+
 ### Reshape with SQL
 
 `--query` runs a DataFusion query over the input, which is registered as a table named `data`. Filter it, or re-cast a column's type and keep the rest:

@@ -5332,6 +5332,7 @@ dependencies = [
  "futures",
  "http",
  "humantime",
+ "libc",
  "lru",
  "md-5",
  "mimalloc",
