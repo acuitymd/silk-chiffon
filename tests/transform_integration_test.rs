@@ -4255,6 +4255,43 @@ async fn sorting_several_sorted_parquet_files_puts_nan_last() {
     assert_eq!(actual["value"].as_ref(), &expected as &dyn Array);
 }
 
+#[tokio::test]
+async fn sorting_a_file_we_sorted_by_a_column_after_a_struct_sorts_it() {
+    let temp_dir = TempDir::new().unwrap();
+    let arrow = temp_dir.path().join("input.arrow");
+    let parquet = temp_dir.path().join("sorted.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let ints = |values: [i64; 4]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let fields = ["a", "b"].map(|name| Arc::new(Field::new(name, DataType::Int64, true)));
+    let s = StructArray::from(vec![
+        (Arc::clone(&fields[0]), ints([1, 2, 3, 4])),
+        (Arc::clone(&fields[1]), ints([1, 2, 3, 4])),
+    ]);
+    // the leaf columns are s.a, s.b, x, and y, so y is the fourth and x the third
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(s) as ArrayRef),
+        ("x", ints([3, 4, 1, 2])),
+        ("y", ints([1, 2, 3, 4])),
+    ])
+    .unwrap();
+    TestFile::write_arrow_batch(&arrow, &batch);
+    let path = |path: &Path| path.to_string_lossy().to_string();
+    for (from, to, sort_by) in [(&arrow, &parquet, "y"), (&parquet, &output, "x")] {
+        run_transform(TestTransformCommand {
+            from: Some(path(from)),
+            to: Some(path(to)),
+            sort_by: Some(sort_by.to_owned()),
+            ..transform_defaults_with(["--parquet-sorted-metadata"])
+        })
+        .await
+        .unwrap();
+    }
+
+    let batches = TestFile::read_arrow_auto(&output);
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(&actual["x"], &ints([1, 2, 3, 4]));
+}
+
 /// Writes a Parquet file with two row groups of two rows. Each one declares the sorting columns, which
 /// are indexes of leaf columns.
 fn write_sorted_row_groups(path: &Path, batch: &RecordBatch, sorting_columns: &[i32]) {
