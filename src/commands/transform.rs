@@ -45,7 +45,7 @@ const SORT_POOL_PERCENT: usize = 75;
 const POOL_PERCENT: usize = 25;
 
 pub(crate) async fn run(args: TransformCommand) -> Result<()> {
-    let interrupt = Interrupt::listen()?;
+    let (interrupt, _listener) = Interrupt::listen()?;
     tokio::select! {
         result = transform(args, &interrupt) => result,
         interrupted = interrupt.before_writing() => Err(interrupted.into()),

@@ -15,7 +15,7 @@ use datafusion::{
     physical_plan::stream::RecordBatchStreamAdapter,
 };
 use futures::StreamExt;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 /// The signal that stopped a command.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
@@ -39,7 +39,7 @@ impl Interrupted {
     }
 }
 
-/// Listens for SIGINT and SIGTERM until the process ends. The first one stops the transform, and a
+/// Listens for SIGINT and SIGTERM while a transform runs. The first one stops the transform, and a
 /// second one ends the process at once.
 #[derive(Clone, Default)]
 pub(crate) struct Interrupt {
@@ -50,11 +50,13 @@ pub(crate) struct Interrupt {
 }
 
 impl Interrupt {
-    pub(crate) fn listen() -> io::Result<Self> {
+    /// Starts listening. Dropping the handle stops it, so that a listener left from one transform
+    /// cannot take the first signal to a later one for its second.
+    pub(crate) fn listen() -> io::Result<(Self, AbortOnDropHandle<()>)> {
         let interrupt = Self::default();
         let mut signals = Signals::listen()?;
         let listener = interrupt.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let first = signals.next().await;
             listener
                 .signal
@@ -62,10 +64,13 @@ impl Interrupt {
                 .expect("only the listener sets the signal");
             listener.received.cancel();
             let second = signals.next().await;
-            eprintln!("Error: {second} again, so the unfinished outputs were not removed");
+            eprintln!(
+                "Error: interrupted again by {}, so the unfinished outputs were not removed",
+                second.name
+            );
             std::process::exit(second.exit_code().into());
         });
-        Ok(interrupt)
+        Ok((interrupt, AbortOnDropHandle::new(task)))
     }
 
     /// Returns the signal if it arrives before the transform starts writing. Once it writes, only
