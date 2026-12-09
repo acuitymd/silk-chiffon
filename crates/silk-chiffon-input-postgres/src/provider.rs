@@ -2054,6 +2054,33 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the server from `just test-postgres`"]
+    async fn text_that_is_not_utf_8_names_its_column() {
+        let admin = create_schema("sql_ascii").await;
+        let sql = "
+            CREATE DATABASE sql_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'
+        ";
+        admin.batch_execute(sql).await.unwrap();
+        // 0xe9 is é in LATIN1
+        let sql =
+            r"CREATE TABLE notes AS SELECT 1 AS id, 'café'::text AS good, E'caf\xe9'::text AS bad";
+        let admin = connect("sql_ascii").await;
+        admin.batch_execute(sql).await.unwrap();
+
+        let mut reference = reference("postgres", "127.0.0.1", "/public/notes", None);
+        reference.database = "sql_ascii".to_owned();
+        let table = open_reference(reference.clone()).await.unwrap();
+        let batches = read(table, "SELECT good FROM data WHERE good = 'café'")
+            .await
+            .unwrap();
+        assert_eq!(batches[0].column(0).as_string::<i32>().value(0), "café");
+
+        let table = open_reference(reference).await.unwrap();
+        let error = message(read(table, "SELECT * FROM data").await.unwrap_err());
+        assert!(error.contains(r#"cannot decode column "bad""#), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
     async fn pushdown_of_a_filter_skips_rows_with_values_that_arrow_cannot_hold() {
         let admin = create_schema("infinite").await;
         let sql = "

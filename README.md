@@ -270,6 +270,8 @@ silk-chiffon transform \
 
 Without `--query`, a command uses all columns. `--exclude-columns` does not prevent the error, because it drops columns after they were read. A filter on the column, `count(location)`, and `DESCRIBE data` are errors too, but `count(*)` works. For `sum(location)`, the error is DataFusion's `SUM not supported for Null`. If a command has several inputs and the column is unsupported in one of them, `--query` cannot use that column of the others either.
 
+**Text encodings.** Postgres converts text from the database's encoding to UTF-8 as it sends it. A `SQL_ASCII` database stores text as bytes without an encoding, so silk-chiffon asks for the bytes as they are stored. A value that is not UTF-8 is then an error that names its column, such as `cannot decode column "note": incomplete utf-8 byte sequence from index 3`.
+
 **Decimals for DuckDB and Polars.** `sum` and `avg` of a `numeric` have no declared precision, so they become `Decimal256(76,38)`. DuckDB 2.0.1 reads a Parquet decimal with more than 38 digits as `DOUBLE`, and Polars 2.2.0 cannot read it. Cast the column to a smaller precision, as `sum(total)::numeric(18,2)` does in the example at the top of this section.
 
 If you need more than 38 digits in a file for DuckDB, add `--parquet-bloom-all-off`. DuckDB 2.0.1 otherwise misses rows when a query compares such a column with `=`.

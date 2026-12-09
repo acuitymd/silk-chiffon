@@ -58,7 +58,7 @@ impl Session {
     ) -> Result<Self> {
         let tls = tls::connector(&reference.tls)?;
         // the connector rejects the empty host name that tokio-postgres passes for a Unix socket
-        let (client, connection) = match &tls {
+        let (client, connection, server_encoding) = match &tls {
             Some(tls) => connect(reference, password, tls, counted).await,
             None => connect(reference, password, &NoTls, counted).await,
         }
@@ -74,7 +74,18 @@ impl Session {
         // transaction, because an error would abort that, and because `SET TRANSACTION SNAPSHOT` has to
         // be its first statement.
         let check = session.client.batch_execute(CHECK_CLIENT_SQL).await;
-        if let Err(error) = session.begin().await {
+        let started = async {
+            if server_encoding.as_deref() == Some("SQL_ASCII") {
+                // Postgres would check the text against UTF-8 as it sends it, and its error does not
+                // name the column; the decoder checks it too, and does
+                (session.client)
+                    .batch_execute("SET client_encoding = 'SQL_ASCII'")
+                    .await
+                    .context("cannot ask Postgres for the text as the database stores it")?;
+            }
+            session.begin().await
+        };
+        if let Err(error) = started.await {
             // a pooler such as PgBouncer answers the first statement with its reason, and then closes
             return match check {
                 Err(reason) if session.client.is_closed() => {
@@ -179,13 +190,14 @@ fn is_cut_off(error: &tokio_postgres::Error) -> bool {
         .is_some_and(|error| error.to_string() == "bytes remaining on stream")
 }
 
-/// Tries each address of the host until a server answers.
+/// Tries each address of the host until a server answers, and returns the `server_encoding` that it
+/// reported.
 async fn connect<T>(
     reference: &PostgresReference,
     password: Option<&[u8]>,
     tls: &T,
     counted: CountedConnection,
-) -> Result<(Client, ConnectionTask)>
+) -> Result<(Client, ConnectionTask, Option<String>)>
 where
     T: MakeTlsConnect<Socket, Stream: Send + 'static> + Clone,
     T::TlsConnect: TlsConnect<Socket, Future: Send> + Send,
@@ -239,12 +251,13 @@ where
         }
     }
     let (client, connection) = result?;
+    let server_encoding = connection.parameter("server_encoding").map(str::to_owned);
     let connection = tokio::spawn(async move {
         let result = connection.await;
         drop(counted);
         result
     });
-    Ok((client, connection))
+    Ok((client, connection, server_encoding))
 }
 
 /// Returns the code of an error that the server sent.
