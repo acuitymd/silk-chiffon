@@ -120,7 +120,7 @@ The URL of a table ends in `/database/schema/table`. The table can also be a vie
 
 The password comes from `PGPASSWORD` or `~/.pgpass`. The connection uses TLS and checks the server's certificate, except on `localhost` and other loopback addresses. [Connection settings](#connection-settings) has the rest, including what to do for a server with a private certificate authority.
 
-The tests run on Postgres 14 and 19, and also read from a standby of each. Reading through a connection pooler such as PgBouncer is untested.
+The tests run on Postgres 14 and 19, and also read from a standby of each. Reads through PgBouncer were tested by hand, as [Connection poolers](#connection-poolers) describes.
 
 #### Connection settings
 
@@ -221,8 +221,9 @@ silk-chiffon transform \
 **Literals.** Some literals need a special form in `--query`:
 
 - **`uuid`:** use the 32 hex digits, as in `WHERE id = X'a0eebc999c0b4ef8bb6d6bb9bd380a11'`. A comparison with text is an error.
-- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes. For some very wide columns, such as `numeric(45,38)`, Postgres applies the filter only if the integer is quoted too.
-- **`timestamp` and `timestamptz`:** write `TIMESTAMP(6)` before a time that is earlier than 1677-09-22 or later than 2262-04-11, as in `WHERE valid_to < TIMESTAMP(6) '9999-12-31'`. Otherwise DataFusion reads it in nanoseconds, which cannot hold such a time, and the command fails. This applies to the timestamp columns of every input too.
+- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. A quoted number is rounded to the scale of the column, so in a `numeric(12,2)` column, `total = '1.495'` matches 1.50. If a number has more digits after the point than the column, cast it to a type that holds them, as in `total = CAST('1.495' AS DECIMAL(13,3))`. Postgres does not apply that filter, but the result is correct. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes. For some very wide columns, such as `numeric(45,38)`, Postgres applies the filter only if the integer is quoted too.
+- **Integers:** keep them from -9223372036854775808 to 18446744073709551615, the range of a signed or an unsigned 64-bit integer. DataFusion reads an integer outside this range as a floating-point number, and then compares the column as one too. So `WHERE id IN (9007199254740993, 18446744073709551616)` also matches 9007199254740992. This applies to every input.
+- **`timestamp` and `timestamptz`:** write `TIMESTAMP(6)` before a time that is earlier than 1677-09-22 or later than 2262-04-11, as in `WHERE valid_to < TIMESTAMP(6) '9999-12-31'`. Otherwise DataFusion reads it in nanoseconds, which cannot hold such a time, and the command fails. Write it before every time of the comparison, because `BETWEEN TIMESTAMP '2020-01-01' AND TIMESTAMP(6) '9999-12-31'` fails too. DataFusion cannot read a year after 9999, so give such a time in microseconds since 1970, as in `CAST(253402300800000000 AS TIMESTAMP(6))` for 10000-01-01. This applies to the timestamp columns of every input too.
 
 #### Grants and row-level security
 
@@ -274,6 +275,8 @@ Without `--query`, a command uses all columns. `--exclude-columns` does not prev
 If you need more than 38 digits in a file for DuckDB, add `--parquet-bloom-all-off`. DuckDB 2.0.1 otherwise misses rows when a query compares such a column with `=`.
 
 Polars 2.2.0 also cannot read the delta encoding that silk-chiffon uses by default for `uuid` columns and for decimals with 19 to 38 digits, unless the column has a dictionary. Add `--parquet-encoding plain` for those.
+
+Polars 2.2.0 panics when it reads any column of a file that has an `interval` column, unless `POLARS_IMPORT_INTERVAL_AS_STRUCT=1` is set. With it, Polars reads intervals from Arrow files, but not from Parquet files. It reads a `json` or `jsonb` column of a Parquet file as `Binary`, unless the file was written with `--parquet-arrow-metadata`.
 
 **Unusual precisions.** If the scale is negative or above the precision, the decimal is wide enough for every value, so `numeric(5,-2)` becomes `Decimal128(7,0)`. A `numeric` with more than 76 digits becomes `Decimal256(76,s)`, where `s` is at most 76, and a value that does not fit is an error. Postgres does not report the precision of a domain inside an array, so the items of such an array become `Decimal256(76,38)`.
 
@@ -327,6 +330,36 @@ Rows arrive in no particular order. Use `--sort-by` to define one, or `--preserv
 
 `--preserve-input-order` cannot be combined with `--query`.
 
+#### Speed
+
+In one test, silk-chiffon read a table of 100 million rows into an Arrow file in 9.4 to 10.2 seconds with 16 or 24 connections, and in 28 seconds with the default of 4. `psql` took 78 seconds to copy it, as long as silk-chiffon with one connection.
+
+The table had 12 columns of the types `bigint`, `int`, `smallint`, `date`, `timestamptz`, `numeric(12,2)`, `double precision`, `boolean`, and `text`, in 1,772,160 pages, which is 13.5 GiB. Postgres 19 ran in Docker on the same Google Cloud `c3d-standard-30` machine, which has 30 vCPUs, and could keep the whole table in `shared_buffers`. Every command wrote its file to memory, and ran twice. Peak memory is the largest resident set size of the two runs:
+
+| Command                                                          | Seconds    | Peak memory |
+| ---------------------------------------------------------------- | ---------- | ----------- |
+| `psql` with `\copy ... TO ... (FORMAT binary)`                   | 77.8, 78.5 | 17 MiB      |
+| silk-chiffon to Arrow, `--postgres-max-connections 1`            | 78.0, 78.3 | 236 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 4`            | 27.8, 28.3 | 408 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 8`            | 14.3, 15.1 | 553 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 16`           | 9.5, 10.2  | 699 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 24`           | 9.4, 9.5   | 912 MiB     |
+| silk-chiffon to Parquet, `--postgres-max-connections 16`         | 11.1, 11.3 | 2.5 GiB     |
+| DuckDB 2.0.1 `COPY` to Parquet, through its `postgres` extension | 13.7, 13.9 | 3.8 GiB     |
+
+silk-chiffon ran with `--target-partitions 24`. `just benchmark-postgres` runs the `psql` and Arrow commands of this test on a server that you choose.
+
+#### Connection poolers
+
+PgBouncer 1.26.1 works in session and transaction pooling modes, with `max_prepared_statements` at 0 or 100. In statement mode, reads fail with `transaction blocks not allowed in statement pooling mode`, because each read is a transaction.
+
+Each connection holds one of the server connections of PgBouncer at least until its transaction ends, which can be the end of the command. If PgBouncer has no free server connection:
+
+- The connection that every read gets waits for one, for at most PgBouncer's `query_wait_timeout`, and then the command fails. For example, a self-join through a pool of one server connection fails, because its first read keeps that connection.
+- The other connections of a table wait until no range is left. The read then continues without them.
+
+PgBouncer rejects a setting such as `statement_timeout` in `options`. Set it for the role or the database instead, with `ALTER ROLE` or `ALTER DATABASE`.
+
 #### Consistency and effect on the server
 
 All connections of one `--from` read the same snapshot, which is taken when the command starts. Rows that other sessions insert, update, or delete later do not change the result. Each `--from` has its own snapshot, even in the same database. If two tables have to match, join them in one `--postgres-query`.
@@ -341,7 +374,7 @@ The transaction can stay open until the command ends, which includes sorting and
 
 - `VACUUM` cannot remove rows in this database that other sessions delete or update.
 - `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and `VACUUM FULL` wait if the command reads their table. New queries on the table then wait behind them.
-- A standby can cancel the read so that it can apply changes from the primary. `max_standby_streaming_delay` limits how long it waits.
+- A standby can cancel the read so that it can apply changes from the primary. `max_standby_streaming_delay` limits how long it waits. The error can then say only that the connection closed in the middle of a message from Postgres, because the standby ends the session while it sends rows.
 
 #### Failures
 
@@ -350,7 +383,7 @@ A read cannot resume. If the connection closes or the server cancels a statement
 The timeouts of the server and the role apply:
 
 - `statement_timeout` limits each range of a split table. For a `--postgres-query` or a table that is not split, it limits the whole read.
-- `idle_in_transaction_session_timeout` can close a connection that is not reading, for example while the other side of a join is read.
+- `idle_in_transaction_session_timeout` can close a connection that is not reading, for example while the other side of a join is read. A connection is also idle after each COPY, while silk-chiffon converts and writes the rows that Postgres has already sent, so a short timeout can end the read of a single table. The error then says that Postgres closed the connection after the COPY.
 
 Use `options` to change them for one command:
 
