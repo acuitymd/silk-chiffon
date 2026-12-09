@@ -117,4 +117,7 @@ fn an_ignored_sigint_stays_ignored() {
     let (status, stderr) = finish(child);
 
     assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{stderr}");
+    assert!(stderr.contains("interrupted by SIGTERM"), "{stderr}");
+    let left: Vec<_> = fs::read_dir(outputs.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
