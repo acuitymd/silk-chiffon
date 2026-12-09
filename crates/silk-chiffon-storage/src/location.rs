@@ -124,7 +124,7 @@ pub fn redact_passwords(location: &str) -> String {
             let mut user_end = rest[..host_end(rest)].rfind('@');
             if matches!(scheme, "postgres" | "postgresql") {
                 let libpq_end = rest
-                    .find(|c| matches!(c, '@' | '/'))
+                    .find(['@', '/'])
                     .filter(|&end| rest[end..].starts_with('@'));
                 user_end = user_end.max(libpq_end);
             }
