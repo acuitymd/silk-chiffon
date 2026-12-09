@@ -1,12 +1,18 @@
 //! Reads from the server that `just test-postgres` starts.
 
-use std::{env, fs, iter, os::unix::fs::PermissionsExt, process, time::Duration};
+use std::{
+    collections::BTreeSet, env, fmt::Debug, fs, iter, os::unix::fs::PermissionsExt, process,
+    sync::Arc, time::Duration,
+};
 
 use arrow::{
-    array::{AsArray, RecordBatch},
-    compute::cast,
-    datatypes::Int32Type,
-    util::display::array_value_to_string,
+    array::{Array, ArrayRef, AsArray, RecordBatch},
+    compute::{cast, concat_batches, sort_to_indices, take_record_batch},
+    datatypes::{
+        DataType, Date32Type, Field, Float32Type, Float64Type, Int32Type, IntervalMonthDayNanoType,
+        IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
+    },
+    util::display::{ArrayFormatter, FormatOptions},
 };
 use assert_cmd::{Command, cargo};
 use predicates::prelude::*;
@@ -16,7 +22,7 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
     time::{sleep, timeout},
 };
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Client, Config, NoTls, types::ToSql};
 
 fn port() -> u16 {
     env::var("SILK_CHIFFON_TEST_POSTGRES_PORT")
@@ -105,156 +111,704 @@ async fn the_password_can_be_in_the_home_directory() {
         .success();
 }
 
-const EVERY_TYPE: &str = r#"
-    CREATE SCHEMA every_type;
-    SET search_path = every_type;
-    CREATE TYPE mood AS ENUM ('calm', 'busy');
+/// A Postgres type, the Arrow types that it becomes, and values of it that are easy to get wrong.
+struct Samples {
+    name: &'static str,
+    postgres_type: &'static str,
+    data_type: DataType,
+    /// The type of the items in an array, which is usually `data_type`.
+    item_type: DataType,
+    extension: Option<&'static str>,
+    /// What Postgres parses to get the values.
+    texts: Vec<String>,
+    /// The same for a value of more than 1 MB.
+    large: Option<String>,
+}
+
+fn samples<T: Into<String>>(
+    name: &'static str,
+    postgres_type: &'static str,
+    data_type: DataType,
+    texts: impl IntoIterator<Item = T>,
+) -> Samples {
+    Samples {
+        name,
+        postgres_type,
+        item_type: data_type.clone(),
+        data_type,
+        extension: None,
+        texts: texts.into_iter().map(Into::into).collect(),
+        large: None,
+    }
+}
+
+const SAMPLE_TYPES: &str = r#"
+    CREATE TYPE mood AS ENUM ('calm', '', '🎀 "very", {odd}');
     CREATE DOMAIN code AS varchar(10);
-    CREATE TABLE samples (
-        flag bool, small smallint, medium int, large bigint, narrow real, wide double precision,
-        payload bytea, label text, short varchar(10), padded char(4), identifier name,
-        feeling mood, code code, document json, indexed jsonb, id uuid,
-        day date, moment time, created timestamp, updated timestamptz,
-        price numeric(12,2), digits_50 numeric(50,10), undeclared numeric,
-        counts int[], labels text[], feelings mood[], documents jsonb[], ids uuid[],
-        prices numeric(12,2)[], days date[], duration interval, durations interval[]
-    );
-    INSERT INTO samples VALUES (
-        true, -32768, 2147483647, -9223372036854775808, 1.5, -0.1,
-        '\x00ff', 'naïve', 'short', 'ab', 'someone',
-        'busy', 'A-1', '{"b": 1,  "a": 2}', '{"b": 1}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
-        '1969-12-31', '23:59:59.999999', '2024-02-29 12:34:56.789012', '2024-02-29 12:34:56+02',
-        -1234567890.12, 1234567890123456789012345678901234567890.0123456789, 0.5,
-        '{1,NULL,3}', '{a,NULL,""}', '{calm}', ARRAY['{"a": 1}']::jsonb[],
-        '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}', '{1.25,NULL}', '{2024-02-29}',
-        '1 year 2 months 3 days 04:05:06.007', '{1 day}'
-    );
-    INSERT INTO samples (flag) VALUES (NULL);
+    CREATE DOMAIN price AS numeric(12,2);
+    CREATE DOMAIN counts AS int[];
 "#;
 
-/// The columns of `samples`, with their Arrow types and the values of the first row.
-const SAMPLES: [(&str, &str, &str); 32] = [
-    ("flag", "Boolean", "true"),
-    ("small", "Int16", "-32768"),
-    ("medium", "Int32", "2147483647"),
-    ("large", "Int64", "-9223372036854775808"),
-    ("narrow", "Float32", "1.5"),
-    ("wide", "Float64", "-0.1"),
-    ("payload", "Binary", "00ff"),
-    ("label", "Utf8", "naïve"),
-    ("short", "Utf8", "short"),
-    ("padded", "Utf8", "ab  "),
-    ("identifier", "Utf8", "someone"),
-    ("feeling", "Utf8", "busy"),
-    ("code", "Utf8", "A-1"),
-    ("document", "Utf8", r#"{"b": 1,  "a": 2}"#),
-    ("indexed", "Utf8", r#"{"b": 1}"#),
-    (
-        "id",
-        "FixedSizeBinary(16)",
-        "a0eebc999c0b4ef8bb6d6bb9bd380a11",
-    ),
-    ("day", "Date32", "1969-12-31"),
-    ("moment", "Time64(µs)", "23:59:59.999999"),
-    ("created", "Timestamp(µs)", "2024-02-29T12:34:56.789012"),
-    ("updated", r#"Timestamp(µs, "UTC")"#, "2024-02-29T10:34:56Z"),
-    ("price", "Decimal128(12, 2)", "-1234567890.12"),
-    (
-        "digits_50",
-        "Decimal256(50, 10)",
-        "1234567890123456789012345678901234567890.0123456789",
-    ),
-    (
-        "undeclared",
-        "Decimal256(76, 38)",
-        "0.50000000000000000000000000000000000000",
-    ),
-    ("counts", "List(Int32)", "[1, , 3]"),
-    ("labels", "List(Utf8)", "[a, , ]"),
-    ("feelings", "List(Utf8)", "[calm]"),
-    (
-        "documents",
-        r#"List(Utf8, metadata: {"ARROW:extension:metadata": "", "ARROW:extension:name": "arrow.json"})"#,
-        r#"[{"a": 1}]"#,
-    ),
-    (
-        "ids",
-        r#"List(FixedSizeBinary(16), metadata: {"ARROW:extension:name": "arrow.uuid"})"#,
-        "[a0eebc999c0b4ef8bb6d6bb9bd380a11]",
-    ),
-    ("prices", "List(Decimal128(12, 2))", "[1.25, ]"),
-    ("days", "List(Date32)", "[2024-02-29]"),
-    (
-        "duration",
-        "Interval(MonthDayNano)",
-        "14 mons 3 days 4 hours 5 mins 6.007000000 secs",
-    ),
-    ("durations", "List(Interval(MonthDayNano))", "[1 days]"),
-];
+/// Returns every supported type except `interval`, which each format stores differently.
+fn every_type(server_version: i32) -> Vec<Samples> {
+    let list = |item| DataType::List(Arc::new(Field::new_list_field(item, true)));
+    let timestamp = |zone| DataType::Timestamp(TimeUnit::Microsecond, zone);
+
+    // the widest value of each sign, the ones closest to zero, and zero
+    let decimals = |whole: usize, scale: usize| {
+        let widest = format!("{}.{}", "9".repeat(whole), "9".repeat(scale));
+        let smallest = format!("{:0<width$}1", "0.", width = scale + 1);
+        let negative = [format!("-{widest}"), format!("-{smallest}")];
+        negative.into_iter().chain([widest, smallest, "0".into()])
+    };
+    let timestamps = |zone: &str| {
+        [
+            format!("4714-11-24 00:00:00{zone} BC"),
+            format!("0001-12-31 23:59:59.999999{zone} BC"),
+            format!("0001-01-01 00:00:00{zone}"),
+            format!("1969-12-31 23:59:59.999999{zone}"),
+            format!("1970-01-01 00:00:00{zone}"),
+            format!("2000-01-01 00:00:00{zone}"),
+            format!("2024-02-29 12:34:56.789012{zone}"),
+            // the last one that Arrow can hold
+            format!("294247-01-10 04:00:54.775807{zone}"),
+        ]
+    };
+    let dates = [
+        "4714-11-24 BC",
+        "0001-12-31 BC",
+        "0001-01-01",
+        "1969-12-31",
+        "1970-01-01",
+        "2000-01-01",
+        "2024-02-29",
+        "5874897-12-31",
+    ];
+    // A column with only NaN and one other value is left out: DataFusion 56 reads every row of such a
+    // Parquet file as the other value.
+    let floats = ["NaN", "-NaN", "Infinity", "-Infinity", "0", "-0", "0.1"];
+    // the largest finite one, the smallest normal one, and the smallest subnormal one
+    let narrow = ["3.4028235e38", "1.1754944e-38", "1e-45"];
+    let wide = [
+        "1.7976931348623157e308",
+        "2.2250738585072014e-308",
+        "5e-324",
+    ];
+    let with_signs = |limits: [&str; 3]| {
+        let limits = limits.map(|limit| [limit.to_owned(), format!("-{limit}")]);
+        let floats = floats.map(str::to_owned).into_iter();
+        floats.chain(limits.into_iter().flatten())
+    };
+
+    let bytes = (0..=u8::MAX).map(|byte| format!("{byte:02x}"));
+    let bytes = bytes.collect::<String>();
+    // the first and last characters of 1, 2, 3, and 4 bytes in UTF-8, without NUL
+    let widths = "\u{1}\u{7f}\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}";
+    let long = "naïve 🎀".repeat(100_000);
+    let document = format!(r#"{{"text": "{long}"}}"#);
+
+    let mut types = vec![
+        samples("bool", "bool", DataType::Boolean, ["true", "false"]),
+        samples("int2", "int2", DataType::Int16, ["-32768", "32767", "0"]),
+        samples(
+            "int4",
+            "int4",
+            DataType::Int32,
+            ["-2147483648", "2147483647", "0"],
+        ),
+        samples(
+            "int8",
+            "int8",
+            DataType::Int64,
+            ["-9223372036854775808", "9223372036854775807", "0"],
+        ),
+        samples("float4", "float4", DataType::Float32, with_signs(narrow)),
+        samples("float8", "float8", DataType::Float64, with_signs(wide)),
+        samples(
+            "numeric_9_2",
+            "numeric(9,2)",
+            DataType::Decimal128(9, 2),
+            decimals(7, 2),
+        ),
+        samples(
+            "numeric_18_4",
+            "numeric(18,4)",
+            DataType::Decimal128(18, 4),
+            decimals(14, 4),
+        ),
+        samples(
+            "numeric_38_18",
+            "numeric(38,18)",
+            DataType::Decimal128(38, 18),
+            decimals(20, 18),
+        ),
+        samples(
+            "numeric_39_0",
+            "numeric(39,0)",
+            DataType::Decimal256(39, 0),
+            ["9".repeat(39), format!("-{}", "9".repeat(39)), "1".into()],
+        ),
+        samples(
+            "numeric_76_38",
+            "numeric(76,38)",
+            DataType::Decimal256(76, 38),
+            decimals(38, 38),
+        ),
+        samples(
+            "numeric",
+            "numeric",
+            DataType::Decimal256(76, 38),
+            decimals(38, 38),
+        ),
+        samples(
+            "numeric_100_50",
+            "numeric(100,50)",
+            DataType::Decimal256(76, 50),
+            decimals(26, 50),
+        ),
+        samples(
+            "numeric_1000_500",
+            "numeric(1000,500)",
+            DataType::Decimal256(76, 76),
+            decimals(0, 76),
+        ),
+        Samples {
+            large: Some(format!(r"\x{}", bytes.repeat(5_000))),
+            ..samples(
+                "bytea",
+                "bytea",
+                DataType::Binary,
+                [r"\x", r"\x00", &format!(r"\x{bytes}")],
+            )
+        },
+        Samples {
+            large: Some(long.clone()),
+            ..samples(
+                "text",
+                "text",
+                DataType::Utf8,
+                ["", " ", "NULL", "\t\r\n\"'\\,{}", "naïve", widths],
+            )
+        },
+        samples(
+            "varchar_10",
+            "varchar(10)",
+            DataType::Utf8,
+            ["", "short", "🎀🎀🎀🎀🎀🎀🎀🎀🎀🎀"],
+        ),
+        // Postgres pads these with spaces to four characters
+        samples(
+            "char_4",
+            "char(4)",
+            DataType::Utf8,
+            ["", "ab", "é", "🎀🎀🎀🎀"],
+        ),
+        samples("bpchar", "bpchar", DataType::Utf8, ["", "ab  "]),
+        samples(
+            "name",
+            "name",
+            DataType::Utf8,
+            ["", "someone", &"x".repeat(63)],
+        ),
+        samples(
+            "mood",
+            "mood",
+            DataType::Utf8,
+            ["calm", "", r#"🎀 "very", {odd}"#],
+        ),
+        samples("code", "code", DataType::Utf8, ["", "A-1"]),
+        Samples {
+            // Postgres does not report the precision of a domain in an array
+            item_type: DataType::Decimal256(76, 38),
+            ..samples(
+                "price",
+                "price",
+                DataType::Decimal128(12, 2),
+                decimals(10, 2),
+            )
+        },
+        // an array in Postgres can start at an index other than 1, and Arrow does not store that
+        samples(
+            "counts",
+            "counts",
+            list(DataType::Int32),
+            ["{}", "{1,NULL,3}", "[5:6]={-2147483648,2147483647}"],
+        ),
+        // a type of the catalogs, which is an array of `int2` with its own name
+        samples(
+            "int2vector",
+            "int2vector",
+            list(DataType::Int16),
+            ["", "1", "-32768 32767"],
+        ),
+        Samples {
+            extension: Some("arrow.json"),
+            large: Some(document.clone()),
+            ..samples(
+                "json",
+                "json",
+                DataType::Utf8,
+                [
+                    "null",
+                    r#""""#,
+                    r#" {"b": 1.10,  "a": "\u0000", "a": 2} "#,
+                    "1e400",
+                ],
+            )
+        },
+        Samples {
+            extension: Some("arrow.json"),
+            large: Some(document),
+            ..samples(
+                "jsonb",
+                "jsonb",
+                DataType::Utf8,
+                [
+                    "null",
+                    r#""""#,
+                    r#" {"b": 1.10,  "a": "🎀", "a": 2} "#,
+                    "1e400",
+                ],
+            )
+        },
+        Samples {
+            extension: Some("arrow.uuid"),
+            ..samples(
+                "uuid",
+                "uuid",
+                DataType::FixedSizeBinary(16),
+                [
+                    "00000000-0000-0000-0000-000000000000",
+                    "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+                    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                ],
+            )
+        },
+        samples("date", "date", DataType::Date32, dates),
+        samples(
+            "time",
+            "time",
+            DataType::Time64(TimeUnit::Microsecond),
+            ["00:00:00", "00:00:00.000001", "23:59:59.999999"],
+        ),
+        samples("timestamp", "timestamp", timestamp(None), timestamps("")),
+        samples(
+            "timestamptz",
+            "timestamptz",
+            timestamp(Some("UTC".into())),
+            timestamps("+00"),
+        ),
+    ];
+    if server_version >= 150_000 {
+        // Postgres 15 added scales that are negative or above the precision
+        types.extend([
+            samples(
+                "numeric_5_minus_2",
+                "numeric(5,-2)",
+                DataType::Decimal128(7, 0),
+                ["-9999900", "9999900", "100", "0"],
+            ),
+            samples(
+                "numeric_3_5",
+                "numeric(3,5)",
+                DataType::Decimal128(5, 5),
+                ["-0.00999", "0.00999", "0.00001", "0"],
+            ),
+        ]);
+    }
+    types
+}
+
+/// Returns SQL that gives `value` the form in which `print` returns it.
+///
+/// It compares numbers and bytes where it can, and not how Postgres and Arrow format a value.
+fn print_in_postgres(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Float32 => "encode(float4send(value), 'hex')".to_owned(),
+        DataType::Float64 => "encode(float8send(value), 'hex')".to_owned(),
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => {
+            format!("round(value, {scale})::text")
+        }
+        DataType::Binary => "encode(value, 'hex')".to_owned(),
+        // a cast to text would remove the spaces at the end of a `char`
+        DataType::Utf8 => "format('%s', value)".to_owned(),
+        DataType::FixedSizeBinary(_) => "replace(value::text, '-', '')".to_owned(),
+        DataType::Date32 => "(value - date '1970-01-01')::text".to_owned(),
+        DataType::Time64(_) => "trunc(extract(epoch FROM value) * 1000000)::text".to_owned(),
+        // extract(epoch FROM value) would round the last timestamp that Arrow can hold
+        DataType::Timestamp(_, zone) => {
+            let sql = "trunc(
+                (value::date - date '1970-01-01') * 86400000000::numeric
+                + extract(epoch FROM value::time) * 1000000
+            )::text";
+            if zone.is_some() {
+                sql.replace("value", "(value AT TIME ZONE 'UTC')")
+            } else {
+                sql.to_owned()
+            }
+        }
+        DataType::Interval(_) => "format(
+            '%s months %s days %s us',
+            extract(year FROM value) * 12 + extract(month FROM value),
+            extract(day FROM value),
+            trunc(
+                extract(hour FROM value) * 3600000000::numeric
+                + extract(minute FROM value) * 60000000
+                + extract(microseconds FROM value)
+            )
+        )"
+        .to_owned(),
+        DataType::List(_) => "'{' || array_to_string(value, ',', 'NULL') || '}'".to_owned(),
+        _ => "value::text".to_owned(),
+    }
+}
+
+type Printed = Vec<Option<String>>;
+
+/// Returns the values of an Arrow array as text.
+fn print(array: &ArrayRef) -> Printed {
+    let options = FormatOptions::new();
+    let formatter = ArrayFormatter::try_new(array, &options).unwrap();
+    let print_valid = |row| match array.data_type() {
+        DataType::Float32 => {
+            let value = array.as_primitive::<Float32Type>().value(row);
+            format!("{:08x}", value.to_bits())
+        }
+        DataType::Float64 => {
+            let value = array.as_primitive::<Float64Type>().value(row);
+            format!("{:016x}", value.to_bits())
+        }
+        DataType::Date32 => array.as_primitive::<Date32Type>().value(row).to_string(),
+        DataType::Time64(TimeUnit::Microsecond) => array
+            .as_primitive::<Time64MicrosecondType>()
+            .value(row)
+            .to_string(),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => array
+            .as_primitive::<TimestampMicrosecondType>()
+            .value(row)
+            .to_string(),
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let value = array.as_primitive::<IntervalMonthDayNanoType>().value(row);
+            assert_eq!(value.nanoseconds % 1_000, 0);
+            let microseconds = value.nanoseconds / 1_000;
+            format!(
+                "{} months {} days {microseconds} us",
+                value.months, value.days
+            )
+        }
+        DataType::List(_) => {
+            let items = print(&array.as_list::<i32>().value(row)).into_iter();
+            let items = items.map(|item| item.unwrap_or_else(|| "NULL".to_owned()));
+            format!("{{{}}}", items.collect::<Vec<_>>().join(","))
+        }
+        // integers and decimals as digits, bytes as hex, and text as it is
+        _ => formatter.value(row).to_string(),
+    };
+    (0..array.len())
+        .map(|row| array.is_valid(row).then(|| print_valid(row)))
+        .collect()
+}
+
+const SAMPLE_ROWS: i32 = 2_000;
+
+/// Creates a table with two columns for each type: one with the values, and one with arrays of them.
+///
+/// There are enough rows for the encodings of the formats. The last row has the large values.
+async fn create_samples(admin: &Client, table: &str, types: &[Samples]) {
+    let columns = types.iter().map(|samples| {
+        let (name, postgres_type) = (samples.name, samples.postgres_type);
+        format!(r#""{name}" {postgres_type}, "{name}_array" {postgres_type}[]"#)
+    });
+    let columns = columns.collect::<Vec<_>>().join(", ");
+    let create = format!("CREATE TABLE {table} (id int NOT NULL, {columns})");
+    admin.batch_execute(&create).await.unwrap();
+
+    // the second item of each array is a null
+    let texts = types.iter().map(|samples| {
+        let mut texts = samples.texts.iter().map(Some).collect::<Vec<_>>();
+        texts.insert(1, None);
+        texts
+    });
+    let texts = texts.collect::<Vec<_>>();
+    let parameters = texts.iter().map(|texts| texts as &(dyn ToSql + Sync));
+    let parameters = parameters.collect::<Vec<_>>();
+    let (arrays, values) = types
+        .iter()
+        .zip(&texts)
+        .zip(1..)
+        .map(|((samples, texts), parameter)| {
+            let (name, count) = (samples.name, texts.len());
+            let array = format!(
+                r#"${parameter}::text[]::{}[] AS "{name}""#,
+                samples.postgres_type
+            );
+            let value = format!(
+                r#"
+                "{name}"[1 + id % {count}],
+                CASE id % 4
+                    WHEN 0 THEN "{name}"
+                    WHEN 1 THEN '{{}}'
+                    WHEN 2 THEN NULL
+                    ELSE "{name}"[1 + id % {count}:]
+                END"#
+            );
+            (array, value)
+        })
+        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let insert = format!(
+        "
+        WITH arrays AS MATERIALIZED (SELECT {})
+        INSERT INTO {table} SELECT id, {} FROM arrays, generate_series(1, {SAMPLE_ROWS}) AS id
+        ",
+        arrays.join(", "),
+        values.join(", "),
+    );
+    admin.execute(&insert, &parameters).await.unwrap();
+
+    let insert = format!("INSERT INTO {table} (id) VALUES ({SAMPLE_ROWS} + 1)");
+    admin.batch_execute(&insert).await.unwrap();
+    for samples in types {
+        let Some(large) = &samples.large else {
+            continue;
+        };
+        assert!(large.len() > 1 << 20);
+        let (name, postgres_type) = (samples.name, samples.postgres_type);
+        let update = format!(
+            r#"
+            UPDATE {table} SET
+                "{name}" = $1::text::{postgres_type},
+                "{name}_array" = ARRAY[$1, NULL, $1]::text[]::{postgres_type}[]
+            WHERE id > {SAMPLE_ROWS}
+            "#
+        );
+        admin.execute(&update, &[large]).await.unwrap();
+    }
+}
+
+/// The values of one type in the rows of a table, and the arrays of them.
+type PrintedRows = (Printed, Vec<Option<Printed>>);
+
+/// Returns what Postgres prints for the rows of `table`, in the order of their IDs.
+async fn samples_in_postgres(admin: &Client, table: &str, types: &[Samples]) -> Vec<PrintedRows> {
+    let mut printed = Vec::new();
+    for samples in types {
+        let name = samples.name;
+        let sql = format!(
+            r#"
+            SELECT
+                (SELECT {} FROM (SELECT "{name}" AS value) AS sample WHERE value IS NOT NULL),
+                CASE WHEN "{name}_array" IS NOT NULL THEN ARRAY(
+                    SELECT CASE WHEN value IS NOT NULL THEN {} END
+                    FROM unnest("{name}_array") WITH ORDINALITY AS item (value, position)
+                    ORDER BY position
+                ) END
+            FROM {table} ORDER BY id
+            "#,
+            print_in_postgres(&samples.data_type),
+            print_in_postgres(&samples.item_type),
+        );
+        let rows = admin.query(&sql, &[]).await.unwrap();
+        printed.push(rows.iter().map(|row| (row.get(0), row.get(1))).unzip());
+    }
+    printed
+}
+
+/// Checks the types of the columns in `batches`, and that their values are the ones of `expected`.
+fn assert_samples(
+    label: &str,
+    batches: &[RecordBatch],
+    types: &[Samples],
+    expected: &[PrintedRows],
+) {
+    let batch = concat_batches(&batches[0].schema(), batches).unwrap();
+    let order = sort_to_indices(&batch["id"], None, None).unwrap();
+    let batch = take_record_batch(&batch, &order).unwrap();
+    assert_eq!(batch.num_columns(), 1 + 2 * types.len(), "{label}");
+
+    let mut differences = BTreeSet::new();
+    let mut difference = |name: &str, expected: &dyn Debug, actual: &dyn Debug| {
+        // the values can be large, so start shortly before the difference
+        let [expected, actual] = [expected, actual].map(|value| format!("{value:?}"));
+        let both = expected.chars().zip(actual.chars());
+        let same = both.take_while(|(left, right)| left == right).count();
+        let [expected, actual] = [expected, actual].map(|text| {
+            let text = text.chars().skip(same.saturating_sub(20));
+            text.take(100).collect::<String>()
+        });
+        differences.insert(format!("{name}: expected {expected}, got {actual}"));
+    };
+    for (samples, (expected, expected_arrays)) in types.iter().zip(expected) {
+        let name = samples.name;
+        let array_name = format!("{name}_array");
+        let values = normalized(&batch[name]);
+        let arrays = normalized(&batch[array_name.as_str()]);
+
+        let schema = batch.schema();
+        let field = schema.field_with_name(name).unwrap();
+        let DataType::List(item) = arrays.data_type() else {
+            panic!("{label}: {array_name} is {}", arrays.data_type());
+        };
+        assert_eq!(values.data_type(), &samples.data_type, "{label}: {name}");
+        assert_eq!(
+            item.data_type(),
+            &samples.item_type,
+            "{label}: {array_name}"
+        );
+        let extensions = [field.extension_type_name(), item.extension_type_name()];
+        assert_eq!(extensions, [samples.extension; 2], "{label}: {name}");
+
+        assert_eq!(values.len(), expected.len(), "{label}");
+        for (expected, value) in expected.iter().zip(print(&values)) {
+            if *expected != value {
+                difference(name, expected, &value);
+            }
+        }
+        for (expected, items) in expected_arrays.iter().zip(arrays.as_list::<i32>().iter()) {
+            let items = items.map(|items| print(&items));
+            if *expected != items {
+                difference(&array_name, expected, &items);
+            }
+        }
+    }
+    let differences = Vec::from_iter(differences).join("\n");
+    assert!(differences.is_empty(), "{label}:\n{differences}");
+}
+
+/// Casts an array from a file to the types of the Postgres input, if only their layout or names differ.
+///
+/// The readers return text and bytes as views, and Parquet has another name for the items of a list.
+fn normalized(array: &ArrayRef) -> ArrayRef {
+    fn data_type(original: &DataType) -> DataType {
+        match original {
+            DataType::Utf8View => DataType::Utf8,
+            DataType::BinaryView => DataType::Binary,
+            DataType::List(item) => {
+                let data_type = data_type(item.data_type());
+                let item = Field::clone(item).with_data_type(data_type);
+                DataType::List(Arc::new(item.with_name(Field::LIST_FIELD_DEFAULT_NAME)))
+            }
+            other => other.clone(),
+        }
+    }
+    cast(array, &data_type(array.data_type())).unwrap()
+}
+
+/// Writes the rows of a Postgres source to a file of this format, and returns what the file contains.
+fn through_file(format: &str, source: &[&str]) -> Vec<RecordBatch> {
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join(format!("samples.{format}"));
+    silk_chiffon()
+        .timeout(Duration::from_secs(120))
+        .arg("transform")
+        .args(source)
+        .arg("--to")
+        .arg(&file)
+        .assert()
+        .success();
+    transform(&["--from", file.to_str().unwrap()])
+}
 
 #[tokio::test]
 #[ignore = "needs the server from `just test-postgres`"]
-async fn every_type_keeps_its_values_in_every_format() {
+async fn every_type_keeps_its_extreme_values_in_every_format() {
     let admin = connect("postgres").await;
-    admin.batch_execute(EVERY_TYPE).await.unwrap();
+    let sql = format!("CREATE SCHEMA every_type; SET search_path = every_type; {SAMPLE_TYPES}");
+    admin.batch_execute(&sql).await.unwrap();
+    let sql = "SELECT current_setting('server_version_num')::int";
+    let types = every_type(admin.query_one(sql, &[]).await.unwrap().get(0));
+    create_samples(&admin, "samples", &types).await;
+    let expected = samples_in_postgres(&admin, "samples", &types).await;
 
     let table = url("postgres/every_type/samples");
     let database = url("postgres");
     let query = "SELECT * FROM every_type.samples";
-    for source in [
-        vec!["--from", &table],
-        vec!["--from", &database, "--postgres-query", query],
+    for (kind, source) in [
+        ("table", vec!["--from", &table]),
+        (
+            "query",
+            vec!["--from", &database, "--postgres-query", query],
+        ),
     ] {
-        let batches = transform(&source);
-        let [batch] = batches.as_slice() else {
-            panic!("expected one batch, got {}", batches.len());
-        };
-        assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), SAMPLES.len());
-        for (index, (name, data_type, value)) in SAMPLES.into_iter().enumerate() {
-            let column = batch.column(index);
-            assert_eq!(batch.schema().field(index).name(), name);
-            assert_eq!(column.data_type().to_string(), data_type, "{name}");
-            assert_eq!(array_value_to_string(column, 0).unwrap(), value, "{name}");
-            assert!(column.is_null(1), "{name}");
+        for format in ["arrow", "parquet", "vortex"] {
+            let batches = through_file(format, &source);
+            let label = format!("{format} from a {kind}");
+            assert_samples(&label, &batches, &types, &expected);
         }
+    }
+}
 
-        // Vortex cannot store intervals
-        let intervals = ["duration", "durations"];
-        for (format, excluded) in [("parquet", &[][..]), ("vortex", &intervals[..])] {
-            let directory = TempDir::new().unwrap();
-            let file = directory.path().join(format!("samples.{format}"));
-            let exclude = excluded
-                .iter()
-                .flat_map(|column| ["--exclude-columns", column]);
-            silk_chiffon()
-                .arg("transform")
-                .args(&source)
-                .args(exclude)
-                .arg("--to")
-                .arg(&file)
-                .assert()
-                .success();
+fn intervals<const N: usize>(texts: [&str; N]) -> [Samples; 1] {
+    let data_type = DataType::Interval(IntervalUnit::MonthDayNano);
+    [samples("interval", "interval", data_type, texts)]
+}
 
-            let from_file = transform(&["--from", file.to_str().unwrap()]);
-            let [from_file] = from_file.as_slice() else {
-                panic!("{format}: expected one batch, got {}", from_file.len());
-            };
-            assert_eq!(from_file.num_columns(), SAMPLES.len() - excluded.len());
-            for (index, column) in from_file.columns().iter().enumerate() {
-                let (schema, expected) = (from_file.schema(), batch.column(index));
-                let field = schema.field(index);
-                // the readers return text and bytes as views
-                let column = cast(column, expected.data_type()).unwrap();
-                assert_eq!(&column, expected, "{format}: {}", field.name());
-                assert_eq!(
-                    field.extension_type_name(),
-                    batch.schema().field(index).extension_type_name(),
-                    "{format}: {}",
-                    field.name()
-                );
-            }
-        }
+#[tokio::test]
+#[ignore = "needs the server from `just test-postgres`"]
+async fn intervals_keep_what_each_format_can_store() {
+    let admin = connect("postgres").await;
+    let sql = "CREATE SCHEMA intervals; SET search_path = intervals";
+    admin.batch_execute(sql).await.unwrap();
+
+    // the time of an Arrow interval has 64 bits of nanoseconds
+    let limits_of_arrow = intervals([
+        "2147483647 months 2147483647 days 2562047:47:16.854775",
+        "-2147483648 months -2147483648 days -2562047:47:16.854775",
+        "1 month -1 day 00:00:00.000001",
+        "-1 month 1 day -00:00:00.000001",
+        "0",
+    ]);
+    // the time of a Parquet interval has 32 bits of milliseconds
+    let limits_of_parquet = intervals([
+        "2147483647 months 2147483647 days 1193:02:47.295999",
+        "1 year 2 months 3 days 04:05:06.007008",
+        "00:00:00.000999",
+        "1 month",
+        "0",
+    ]);
+    let truncated = intervals([
+        "2147483647 months 2147483647 days 1193:02:47.295",
+        "1 year 2 months 3 days 04:05:06.007",
+        "0",
+        "1 month",
+        "0",
+    ]);
+    create_samples(&admin, "arrow", &limits_of_arrow).await;
+    create_samples(&admin, "parquet", &limits_of_parquet).await;
+    create_samples(&admin, "truncated", &truncated).await;
+    for (format, types, expected) in [
+        ("arrow", limits_of_arrow, "arrow"),
+        ("parquet", limits_of_parquet, "truncated"),
+    ] {
+        let expected = samples_in_postgres(&admin, expected, &types).await;
+        let table = url(&format!("postgres/intervals/{format}"));
+        let batches = through_file(format, &["--from", &table]);
+        assert_samples(format, &batches, &types, &expected);
+    }
+
+    let negative = "column 'value' has a negative interval";
+    let too_long = "column 'value' has an interval whose time is more than 4294967295 milliseconds";
+    let no_intervals = "not implemented for Arrow data type Interval(MonthDayNano)";
+    for (format, value, expected) in [
+        ("parquet", "interval '-1 month'", negative),
+        ("parquet", "interval '1 month -1 day'", negative),
+        ("parquet", "interval '-00:00:00.000001'", negative),
+        ("parquet", "ARRAY[interval '-1 day']", negative),
+        ("parquet", "interval '1193:02:47.296'", too_long),
+        ("vortex", "interval '1 day'", no_intervals),
+        ("vortex", "ARRAY[interval '1 day']", no_intervals),
+    ] {
+        let directory = TempDir::new().unwrap();
+        let output = directory.path().join(format!("output.{format}"));
+        silk_chiffon()
+            .timeout(Duration::from_secs(120))
+            .args(["transform", "--from", &url("postgres")])
+            .args(["--postgres-query", &format!("SELECT {value} AS value")])
+            .arg("--to")
+            .arg(&output)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected));
+        assert!(!output.exists(), "{format}: {value}");
     }
 }
 
