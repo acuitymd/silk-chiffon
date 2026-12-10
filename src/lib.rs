@@ -948,7 +948,7 @@ struct TransformArgs {
         value_name = "GENERATION",
         value_parser = clap::value_parser!(i64).range(0..),
         requires = "to",
-        conflicts_with = "overwrite",
+        conflicts_with_all = ["overwrite", "to_many"],
         help_heading = "Output Behavior"
     )]
     pub gcs_if_generation_match: Option<i64>,
@@ -1544,6 +1544,27 @@ mod tests {
 
     mod cli_validation_tests {
         use super::*;
+
+        #[test]
+        fn generation_match_rejects_partitioned_output() {
+            let err = Cli::try_parse_from([
+                "silk-chiffon",
+                "transform",
+                "--from",
+                "input.parquet",
+                "--to-many",
+                "gs://test-bucket/out-{{ name }}.parquet",
+                "--by",
+                "name",
+                "--gcs-if-generation-match",
+                "42",
+            ])
+            .unwrap_err();
+
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            let message = err.to_string();
+            assert!(message.contains("--gcs-if-generation-match") && message.contains("--to-many"));
+        }
 
         #[test]
         fn gcs_upload_listing_can_include_digests() {
