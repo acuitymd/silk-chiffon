@@ -234,6 +234,19 @@ silk-chiffon transform --from orders.parquet --to-many 'bucket={{bucket}}.parque
   --query "SELECT *, abs(farm_fingerprint(order_id)) % 300 AS bucket FROM data"
 ```
 
+A null key produces a null fingerprint. For run-end encoded binary keys, the function hashes each visible non-null run once and repeats the result for the rows in that run.
+
+<details>
+<summary>Fingerprint performance on 64-byte binary keys</summary>
+
+With four identical keys per run, hashing the encoded values took 2.89 ns/row on an AMD EPYC 9B14 and 3.22 ns/row on a 7B13. Expanding the keys before hashing took 13.46 and 14.34 ns/row, respectively.
+
+For flat arrays, skipping nulls took 7.64 ns/row on the 9B14 at 1% nulls and 4.47 ns/row at 50% nulls. Hashing every slot and then clearing the null results took 6.47 and 6.90 ns/row at the same null rates.
+
+These are median times for an in-memory batch of 8,195 synthetic keys on one pinned x86-64 vCPU, with 21 samples per case. Timing includes producing the Arrow result array. SQL planning and file I/O are outside the timed region.
+
+</details>
+
 ### Tune the Parquet output
 
 Compression, row-group size, statistics, and bloom filters are all yours to set. Bloom filters turn on automatically for the low-cardinality columns that keep dictionary encoding. Override a column by hand when you already know its cardinality:
