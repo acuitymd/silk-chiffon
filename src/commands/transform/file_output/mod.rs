@@ -820,15 +820,17 @@ fn completed_output(
     partition_fields: Vec<report::PartitionFieldValue>,
 ) -> CompletedFileOutput {
     let objects = completion.durable_objects();
-    // A digest describes one object, and every file format writes exactly one per output.
-    let gcs = objects.first().and_then(UploadedObject::gcs_info).cloned();
-    let hashes = match objects {
-        [object] => object
-            .digests()
-            .iter()
-            .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
-            .collect(),
-        _ => BTreeMap::new(),
+    // The report has one metadata field per output entry, so it needs one unambiguous object.
+    let (hashes, gcs) = match objects {
+        [object] => (
+            object
+                .digests()
+                .iter()
+                .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
+                .collect(),
+            object.gcs_info().cloned(),
+        ),
+        _ => (BTreeMap::new(), None),
     };
     CompletedFileOutput {
         durable_locations: completion

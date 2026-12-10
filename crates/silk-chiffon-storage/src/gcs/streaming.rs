@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -10,7 +10,7 @@ use googleapis_tonic_google_storage_v2::google::storage::v2::{
     write_object_response::WriteStatus,
 };
 use object_store::gcp::GcpCredentialProvider;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request,
@@ -102,13 +102,14 @@ impl StreamingUpload {
     pub(crate) async fn run(
         self,
         hashes: HashAlgorithms,
+        hash_slots: Arc<Semaphore>,
         bytes: mpsc::Receiver<Bytes>,
         terminal: oneshot::Receiver<TerminalAction>,
         cancellation: CancellationToken,
     ) -> Result<Option<UploadedObject>, ObjectUploadError> {
         let target = self.target.clone();
         cancellation
-            .run_until_cancelled(self.write(hashes, bytes, terminal))
+            .run_until_cancelled(self.write(hashes, hash_slots, bytes, terminal))
             .await
             .transpose()
             .map_err(|source| ObjectUploadError::Complete { target, source })
@@ -117,6 +118,7 @@ impl StreamingUpload {
     async fn write(
         self,
         hashes: HashAlgorithms,
+        hash_slots: Arc<Semaphore>,
         bytes: mpsc::Receiver<Bytes>,
         terminal: oneshot::Receiver<TerminalAction>,
     ) -> Result<UploadedObject> {
@@ -142,7 +144,15 @@ impl StreamingUpload {
         };
 
         let (describe, description) = oneshot::channel();
-        let messages = write_requests(self.spec, self.target, hashes, bytes, terminal, describe);
+        let messages = write_requests(
+            self.spec,
+            self.target,
+            hashes,
+            hash_slots,
+            bytes,
+            terminal,
+            describe,
+        );
         let mut request = Request::new(messages);
         request
             .metadata_mut()
@@ -178,6 +188,7 @@ fn write_requests(
     spec: WriteObjectSpec,
     target: Url,
     algorithms: HashAlgorithms,
+    hash_slots: Arc<Semaphore>,
     mut bytes: mpsc::Receiver<Bytes>,
     mut terminal: oneshot::Receiver<TerminalAction>,
     describe: oneshot::Sender<Result<UploadedObject, tokio::task::JoinError>>,
@@ -208,7 +219,18 @@ fn write_requests(
             let Some(mut chunk) = chunk else { break };
             while !chunk.is_empty() {
                 let content = chunk.split_to(chunk.len().min(MAX_WRITE_CHUNK_BYTES));
+                // The digest lanes retain the chunk even after gRPC has sent it.
+                let slot = if algorithms.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(
+                        Arc::clone(&hash_slots).acquire_owned().await.expect("upload slots stay open"),
+                    ))
+                };
                 hasher.update(&content);
+                if let Some(slot) = slot {
+                    hasher.hold(&slot);
+                }
                 let chunk_crc = crc32c::crc32c(&content);
                 crc = crc32c::crc32c_combine(crc, chunk_crc, content.len());
                 let size = i64::try_from(content.len()).expect("GCS message is capped at 2 MiB");
@@ -257,18 +279,24 @@ mod tests {
         let bytes = Bytes::from(vec![0x9a; MAX_WRITE_CHUNK_BYTES + 3]);
         output.send(bytes.clone()).await.unwrap();
 
+        let hash_slots = Arc::new(Semaphore::new(1));
+        let occupied = Arc::clone(&hash_slots).acquire_owned().await.unwrap();
         let stream = write_requests(
             WriteObjectSpec {
                 if_generation_match: Some(0),
                 ..WriteObjectSpec::default()
             },
             Url::parse("gs://test/export.parquet").unwrap(),
-            HashAlgorithms::NONE,
+            [crate::HashAlgorithm::Crc32c].into_iter().collect(),
+            hash_slots,
             input,
             terminal,
             describe,
         );
         pin_mut!(stream);
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(occupied);
+
         let first = stream.next().await.unwrap();
         assert!(matches!(
             &first.first_message,
@@ -301,9 +329,14 @@ mod tests {
             final_message.object_checksums.unwrap().crc32c,
             Some(crc32c::crc32c(&bytes))
         );
+        let uploaded = description.await.unwrap().unwrap();
         assert_eq!(
-            description.await.unwrap().unwrap().bytes_written(),
+            uploaded.bytes_written(),
             u64::try_from(bytes.len()).unwrap()
+        );
+        assert_eq!(
+            uploaded.digests().get(crate::HashAlgorithm::Crc32c),
+            Some(format!("{:08x}", crc32c::crc32c(&bytes)).as_str())
         );
     }
 }

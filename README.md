@@ -198,7 +198,7 @@ silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \
   --gcs-if-generation-match 1700000000000123 --list-gcs-uploads --output-format json
 ```
 
-`--list-gcs-uploads` lists completed GCS outputs and adds `gcs_generation` and `gcs_etag` to the JSON report when the upload response includes those values. The generation is a decimal string. The streaming write requires GCS to return it. Multipart completion may omit it. Use `--list-outputs-file` to write the report to a file.
+`--list-gcs-uploads` lists completed GCS outputs and adds `gcs_generation` and `gcs_etag` for each single-object output when the upload response includes those values. The generation is a decimal string. The streaming write requires GCS to return it. Multipart completion may omit it. Use `--list-outputs-file` to write the report to a file.
 
 The gRPC stream uses the same Application Default Credentials discovery as the HTTP client. Use `--gcs-grpc-endpoint` to target a different gRPC endpoint, such as an emulator together with `--gcs-anonymous`.
 

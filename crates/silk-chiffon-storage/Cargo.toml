@@ -13,13 +13,13 @@ description = "Object storage integration for Silk Chiffon"
 [features]
 default = ["local-bare-paths"]
 gcs = [
-    "dep:async-stream",
-    "dep:base64",
-    "dep:googleapis-tonic-google-storage-v2",
-    "dep:http",
-    "dep:http-body-util",
-    "dep:tonic",
-    "object_store/gcp",
+  "dep:async-stream",
+  "dep:base64",
+  "dep:googleapis-tonic-google-storage-v2",
+  "dep:http",
+  "dep:http-body-util",
+  "dep:tonic",
+  "object_store/gcp",
 ]
 local = ["object_store/fs"]
 local-bare-paths = ["local"]

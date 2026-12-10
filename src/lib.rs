@@ -599,6 +599,7 @@ impl fmt::Display for SortSpec {
 
 #[derive(Args, Clone, Debug)]
 #[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema", "list_gcs_uploads"]).multiple(true)))]
+#[command(group(ArgGroup::new("output_listing").args(["list_outputs", "list_gcs_uploads"]).multiple(true)))]
 struct TransformArgs {
     /// Exact input reference. May be specified multiple times.
     #[arg(
@@ -928,7 +929,7 @@ struct TransformArgs {
         long,
         value_enum,
         value_delimiter = ',',
-        requires = "list_outputs",
+        requires = "output_listing",
         help_heading = "Output Behavior"
     )]
     pub output_hash: Vec<silk_chiffon_storage::HashAlgorithm>,
@@ -1543,6 +1544,24 @@ mod tests {
 
     mod cli_validation_tests {
         use super::*;
+
+        #[test]
+        fn gcs_upload_listing_can_include_digests() {
+            assert!(
+                Cli::try_parse_from([
+                    "silk-chiffon",
+                    "transform",
+                    "--from",
+                    "input.parquet",
+                    "--to",
+                    "gs://test-bucket/output.parquet",
+                    "--list-gcs-uploads",
+                    "--output-hash",
+                    "md5",
+                ])
+                .is_ok()
+            );
+        }
 
         #[test]
         fn test_preserve_input_order_conflicts_with_query() {

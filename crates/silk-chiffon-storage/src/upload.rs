@@ -242,7 +242,11 @@ impl ObjectUpload {
                 #[cfg(feature = "gcs")]
                 {
                     match streaming {
-                        Some(stream) => UploadTransport::GcsStreaming(stream, hashes),
+                        Some(stream) => UploadTransport::GcsStreaming(
+                            stream,
+                            hashes,
+                            Arc::clone(&handle.object_upload_context.part_permits),
+                        ),
                         None => UploadTransport::ObjectStore(Box::new(UploadWorker::new(
                             handle, hashes,
                         ))),
@@ -368,9 +372,15 @@ impl ObjectUpload {
                         run_upload(*worker, receiver, terminal_receiver, cancellation).await
                     }
                     #[cfg(feature = "gcs")]
-                    UploadTransport::GcsStreaming(stream, hashes) => {
+                    UploadTransport::GcsStreaming(stream, hashes, hash_slots) => {
                         stream
-                            .run(hashes, receiver, terminal_receiver, cancellation)
+                            .run(
+                                hashes,
+                                hash_slots,
+                                receiver,
+                                terminal_receiver,
+                                cancellation,
+                            )
                             .await
                     }
                 }
@@ -424,7 +434,11 @@ impl Write for BlockingObjectUploadWriter {
 enum UploadTransport {
     ObjectStore(Box<UploadWorker>),
     #[cfg(feature = "gcs")]
-    GcsStreaming(Box<crate::gcs::StreamingUpload>, HashAlgorithms),
+    GcsStreaming(
+        Box<crate::gcs::StreamingUpload>,
+        HashAlgorithms,
+        Arc<Semaphore>,
+    ),
 }
 
 async fn run_upload(
