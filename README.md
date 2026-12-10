@@ -226,6 +226,14 @@ silk-chiffon transform --from data.arrow --to compact.parquet \
   --query "SELECT * EXCEPT (created_at), arrow_cast(created_at, 'Date32') AS created_at FROM data"
 ```
 
+Besides DataFusion's functions, a query can call `farm_fingerprint(value)`, which returns what BigQuery's `FARM_FINGERPRINT` returns for the same string or binary value. Use it to place rows in the buckets a BigQuery table already uses:
+
+```bash
+# the bucket BigQuery computes with MOD(ABS(FARM_FINGERPRINT(order_id)), 300)
+silk-chiffon transform --from orders.parquet --to-many 'bucket={{bucket}}.parquet' --by bucket \
+  --query "SELECT *, abs(farm_fingerprint(order_id)) % 300 AS bucket FROM data"
+```
+
 ### Tune the Parquet output
 
 Compression, row-group size, statistics, and bloom filters are all yours to set. Bloom filters turn on automatically for the low-cardinality columns that keep dictionary encoding. Override a column by hand when you already know its cardinality:

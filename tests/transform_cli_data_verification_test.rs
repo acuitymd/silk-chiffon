@@ -524,6 +524,54 @@ fn test_query_filter() {
 }
 
 #[test]
+fn test_farm_fingerprint_binary_keys() {
+    use arrow::array::{ArrayRef, AsArray, BinaryDictionaryBuilder, FixedSizeBinaryArray};
+    use arrow::datatypes::{Int32Type, Int64Type};
+
+    let mut dictionary = BinaryDictionaryBuilder::<Int32Type>::new();
+    dictionary.append([0xff, 0x00]).unwrap();
+    dictionary.append_null();
+    let fixed = FixedSizeBinaryArray::try_from_iter([[0xff, 0x00], *b"ab"].into_iter()).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("dict_key", Arc::new(dictionary.finish()) as ArrayRef),
+        ("fixed_key", Arc::new(fixed)),
+    ])
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    TestFile::write_arrow_batch(&dir.path().join("input.arrow"), &batch);
+
+    cargo::cargo_bin_cmd!("silk-chiffon")
+        .current_dir(dir.path())
+        .args([
+            "transform",
+            "--from",
+            "input.arrow",
+            "--to",
+            "output.arrow",
+            "--query",
+            "SELECT farm_fingerprint(dict_key), farm_fingerprint(fixed_key), \
+                    farm_fingerprint(NULL) FROM data",
+        ])
+        .assert()
+        .success();
+
+    let batches = TestFile::read_arrow(&dir.path().join("output.arrow"));
+    let batch = &batches[0];
+    // Google Fingerprint64 for [0xff, 0x00] and b"ab", as signed integers.
+    let binary_hash = 220_203_550_205_093_463;
+    let ab_hash = -6_157_143_815_960_550_114;
+    assert_eq!(
+        batch.column(0).as_primitive::<Int64Type>(),
+        &Int64Array::from(vec![Some(binary_hash), None])
+    );
+    assert_eq!(
+        batch.column(1).as_primitive::<Int64Type>(),
+        &Int64Array::from(vec![binary_hash, ab_hash])
+    );
+    assert_eq!(batch.column(2).null_count(), 2);
+}
+
+#[test]
 fn test_query_projection() {
     let temp_dir = TempDir::new().unwrap();
     let input = temp_dir.path().join("input.arrow");
