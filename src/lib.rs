@@ -663,12 +663,16 @@ struct TransformArgs {
 
     /// SQL query to apply to the data. The input data is available as table 'data'.
     ///
+    /// farm_fingerprint(value) hashes a string or binary value to the same signed
+    /// 64-bit integer as BigQuery's FARM_FINGERPRINT. A NULL input returns NULL.
+    ///
     /// Examples:
     ///
     ///     --query "SELECT * FROM data WHERE status = 'active'"
     ///     --query "SELECT id, name, amount FROM data"
     ///     --query "SELECT region, SUM(amount) FROM data GROUP BY region"
     ///     --query "SELECT *, amount * 1.1 as adjusted FROM data"
+    ///     --query "SELECT farm_fingerprint(order_id) AS fingerprint FROM data"
     #[arg(short, long, verbatim_doc_comment, help_heading = "Transformations")]
     pub query: Option<String>,
 

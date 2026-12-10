@@ -73,12 +73,16 @@ Examples:
 - `-e`, `--exclude-columns <EXCLUDE_COLUMNS>` — Names of columns to exclude from the output
 - `-q`, `--query <QUERY>` — SQL query to apply to the data. The input data is available as table 'data'.
 
+  farm_fingerprint(value) hashes a string or binary value to the same signed
+  64-bit integer as BigQuery's FARM_FINGERPRINT. A NULL input returns NULL.
+
   Examples:
 
       --query "SELECT * FROM data WHERE status = 'active'"
       --query "SELECT id, name, amount FROM data"
       --query "SELECT region, SUM(amount) FROM data GROUP BY region"
       --query "SELECT *, amount * 1.1 as adjusted FROM data"
+      --query "SELECT farm_fingerprint(order_id) AS fingerprint FROM data"
 - `-s`, `--sort-by <SORT_BY>` — Sort the data by one or more columns before writing.
 
   Format: A comma-separated list like `col_a,col_b:desc,col_c`.
