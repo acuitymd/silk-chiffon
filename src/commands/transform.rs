@@ -23,6 +23,7 @@ use silk_chiffon_core::{
     OpenSinkMode, Pipeline, PreparedPipeline, PresentationMode, SinkBindingConfig, SortColumn,
     default_non_spillable_reserve, union_input_providers_by_name,
 };
+use silk_chiffon_storage::{ExistingOutput, GcsWriteCondition, OutputPreparation};
 use tabled::{builder::Builder, settings::Style};
 
 mod file_input;
@@ -54,11 +55,14 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         max_open_partitions,
         exclude_columns,
         list_outputs,
+        list_gcs_uploads,
         list_schema,
         list_outputs_file,
         output_hash,
         create_dirs,
         overwrite,
+        gcs_stream_upload,
+        gcs_if_generation_match,
         query,
         dialect,
         sort_by,
@@ -108,7 +112,17 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
             PresentationPreference::default().resolve()
         }
     });
-    let list_outputs = list_outputs.is_some();
+    let list_outputs = list_outputs.is_some() || list_gcs_uploads;
+    if gcs_stream_upload || gcs_if_generation_match.is_some() || list_gcs_uploads {
+        anyhow::ensure!(cfg!(feature = "gcs"), "GCS support is disabled");
+        anyhow::ensure!(
+            to.as_deref()
+                .or(to_many.as_deref())
+                .and_then(explicit_scheme)
+                == Some("gs"),
+            "GCS upload options require a gs:// output"
+        );
+    }
 
     let usable_cpus = thread_budget
         .map(|spec| spec.resolve())
@@ -379,13 +393,29 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         open_sink_mode,
         output_ordering,
     );
+    let existing_output = if overwrite {
+        ExistingOutput::Allow
+    } else {
+        ExistingOutput::RejectIfObserved
+    };
+    let mut preparation =
+        OutputPreparation::new(existing_output, create_dirs).with_hashes(output_hash);
+    if let Some(generation) = gcs_if_generation_match {
+        preparation =
+            preparation.with_gcs_streaming(GcsWriteCondition::GenerationMatch(generation));
+    } else if gcs_stream_upload {
+        let condition = if overwrite {
+            GcsWriteCondition::Unconditional
+        } else {
+            GcsWriteCondition::GenerationMatch(0)
+        };
+        preparation = preparation.with_gcs_streaming(condition);
+    }
     let target = match (to, to_many) {
         (Some(target), None) => FileOutputRequest::Exact {
             target,
             exclude_columns,
-            create_dirs,
-            overwrite,
-            hashes: output_hash,
+            preparation,
         },
         (None, Some(pattern)) => FileOutputRequest::Template {
             pattern,
@@ -394,9 +424,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
             max_open_partitions,
             memory_budget: total_budget,
             exclude_columns,
-            create_dirs,
-            overwrite,
-            hashes: output_hash,
+            preparation,
         },
         _ => unreachable!("Clap requires exactly one output mode"),
     };
@@ -412,6 +440,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
                 list_outputs_file.as_deref(),
                 list_outputs,
                 list_schema,
+                list_gcs_uploads,
             )?;
         }
         Ok(())
@@ -531,6 +560,7 @@ fn print_file_report(
     output_path: Option<&Utf8Path>,
     include_outputs: bool,
     include_schema: bool,
+    include_gcs: bool,
 ) -> Result<()> {
     let output = match mode {
         PresentationMode::Text => {
@@ -539,11 +569,15 @@ fn print_file_report(
                 sections.push(report.schema_text());
             }
             if include_outputs && !report.outputs().is_empty() {
-                sections.push(render_output_table(report, output_path.is_none()));
+                sections.push(render_output_table(
+                    report,
+                    output_path.is_none(),
+                    include_gcs,
+                ));
             }
             sections.join("\n\n")
         }
-        PresentationMode::Json => report.to_json(include_outputs, include_schema)?,
+        PresentationMode::Json => report.to_json(include_outputs, include_schema, include_gcs)?,
     };
 
     if let Some(path) = output_path {
@@ -556,7 +590,7 @@ fn print_file_report(
     Ok(())
 }
 
-fn render_output_table(report: &FileOutputReport, color: bool) -> String {
+fn render_output_table(report: &FileOutputReport, color: bool, include_gcs: bool) -> String {
     let mut builder = Builder::default();
 
     let mut header: Vec<String> = report
@@ -573,6 +607,9 @@ fn render_output_table(report: &FileOutputReport, color: bool) -> String {
     header.push("Durable Locations".to_string());
     header.push("Rows Written".to_string());
     header.push("Bytes Written".to_string());
+    if include_gcs {
+        header.extend(["GCS Generation".to_string(), "GCS ETag".to_string()]);
+    }
     let hash_names: Vec<&str> = report
         .outputs()
         .first()
@@ -608,6 +645,20 @@ fn render_output_table(report: &FileOutputReport, color: bool) -> String {
             } else {
                 row.push(count);
             }
+        }
+        if include_gcs {
+            row.extend([
+                completed
+                    .gcs
+                    .as_ref()
+                    .and_then(|info| info.generation.clone())
+                    .unwrap_or_default(),
+                completed
+                    .gcs
+                    .as_ref()
+                    .and_then(|info| info.etag.clone())
+                    .unwrap_or_default(),
+            ]);
         }
         row.extend(
             hash_names

@@ -598,7 +598,7 @@ impl fmt::Display for SortSpec {
 }
 
 #[derive(Args, Clone, Debug)]
-#[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema"]).multiple(true)))]
+#[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema", "list_gcs_uploads"]).multiple(true)))]
 struct TransformArgs {
     /// Exact input reference. May be specified multiple times.
     #[arg(
@@ -906,6 +906,10 @@ struct TransformArgs {
     #[arg(long, short = 'l', num_args = 0..=1, value_enum, help_heading = "Output Behavior")]
     pub list_outputs: Option<Option<PresentationMode>>,
 
+    /// List completed GCS outputs with their generation and ETag when GCS returned them.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub list_gcs_uploads: bool,
+
     /// List the schema shared by the output files.
     #[arg(long, help_heading = "Output Behavior")]
     pub list_schema: bool,
@@ -932,6 +936,21 @@ struct TransformArgs {
     /// Create file-output directories as needed.
     #[arg(long, default_value_t = true, help_heading = "Output Behavior")]
     pub create_dirs: bool,
+
+    /// Upload GCS outputs in one stream per object. Without --overwrite, create only.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub gcs_stream_upload: bool,
+
+    /// Stream to a single GCS target, replacing only the given generation (0 means create only).
+    #[arg(
+        long,
+        value_name = "GENERATION",
+        value_parser = clap::value_parser!(i64).range(0..),
+        requires = "to",
+        conflicts_with = "overwrite",
+        help_heading = "Output Behavior"
+    )]
+    pub gcs_if_generation_match: Option<i64>,
 
     /// Overwrite existing file outputs.
     #[arg(long, help_heading = "Output Behavior")]
@@ -967,11 +986,14 @@ pub struct TransformCommand {
     partition_strategy: PartitionStrategy,
     max_open_partitions: Option<usize>,
     list_outputs: Option<Option<PresentationMode>>,
+    list_gcs_uploads: bool,
     list_schema: bool,
     list_outputs_file: Option<Utf8PathBuf>,
     output_hash: silk_chiffon_storage::HashAlgorithms,
     create_dirs: bool,
     overwrite: bool,
+    gcs_stream_upload: bool,
+    gcs_if_generation_match: Option<i64>,
     formats: silk_chiffon_core::TransformBindings,
     storage: silk_chiffon_storage::StorageSession,
     service_inputs: Box<[silk_chiffon_core::ServiceInputBinding]>,
@@ -1024,11 +1046,14 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_gcs_uploads,
             list_schema,
             list_outputs_file,
             output_hash,
             create_dirs,
             overwrite,
+            gcs_stream_upload,
+            gcs_if_generation_match,
         } = args;
 
         let inputs = InputOperands {
@@ -1064,11 +1089,14 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_gcs_uploads,
             list_schema,
             list_outputs_file,
             output_hash: output_hash.into_iter().collect(),
             create_dirs,
             overwrite,
+            gcs_stream_upload,
+            gcs_if_generation_match,
             formats,
             storage,
             service_inputs,

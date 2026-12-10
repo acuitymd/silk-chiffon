@@ -143,7 +143,9 @@ impl StorageSession {
             });
         }
 
-        if preparation.existing_output() == ExistingOutput::RejectIfObserved {
+        if preparation.gcs_streaming().is_none()
+            && preparation.existing_output() == ExistingOutput::RejectIfObserved
+        {
             match target.object_store().head(target.object_path()).await {
                 Ok(_) => {
                     return Err(StorageError::OutputTargetAlreadyExists {
@@ -165,7 +167,32 @@ impl StorageSession {
                 target: target.url().clone(),
                 source,
             })?;
-        Ok(PreparedOutputTarget::new(target, preparation.hashes()))
+        #[cfg(feature = "gcs")]
+        let gcs_streaming = preparation
+            .gcs_streaming()
+            .map(|condition| {
+                backend
+                    .gcs_streaming_target(&target, condition)
+                    .map_err(|source| StorageError::OutputTargetPreparation {
+                        backend: backend.name(),
+                        target: target.url().clone(),
+                        source,
+                    })
+            })
+            .transpose()?;
+        #[cfg(not(feature = "gcs"))]
+        if preparation.gcs_streaming().is_some() {
+            return Err(StorageError::OutputTargetPreparation {
+                backend: backend.name(),
+                target: target.url().clone(),
+                source: anyhow::anyhow!("GCS streaming support is disabled"),
+            });
+        }
+
+        let prepared = PreparedOutputTarget::new(target, preparation.hashes());
+        #[cfg(feature = "gcs")]
+        let prepared = prepared.with_gcs_streaming(gcs_streaming);
+        Ok(prepared)
     }
 
     /// Expands one exact location or object-path glob into zero or more input objects.
