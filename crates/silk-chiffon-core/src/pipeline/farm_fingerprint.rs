@@ -323,6 +323,9 @@ impl ScalarUDFImpl for FarmFingerprint {
 }
 
 #[cfg(test)]
+mod google_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
