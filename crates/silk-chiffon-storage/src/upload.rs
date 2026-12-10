@@ -162,18 +162,12 @@ impl ActiveUpload {
     }
 
     async fn abort(mut self, target: &Url) -> Result<(), ObjectUploadError> {
-        self.cancellation.cancel();
-        let terminal_sent = self
-            .terminal
-            .take()
-            .expect("terminal action has not been sent")
-            .send(TerminalAction::Abort)
-            .is_ok();
-        self.join(target).await?;
-        if !terminal_sent {
+        self.request_abort();
+        // Cancellation can finish before the worker receives the abort message.
+        if self.join(target).await?.is_some() {
             return Err(ObjectUploadError::Abort {
                 target: target.clone(),
-                source: anyhow::anyhow!("upload task stopped before abort"),
+                source: anyhow::anyhow!("upload completed instead of aborting"),
             });
         }
         Ok(())
@@ -897,4 +891,25 @@ fn parse_part_size(input: &str) -> Result<NonZeroUsize, String> {
     let size =
         usize::try_from(bytes).map_err(|_| format!("upload part size is too large: {input}"))?;
     NonZeroUsize::new(size).ok_or_else(|| "upload part size must be at least 1 byte".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abort_succeeds_if_the_worker_already_cancelled() {
+        let (terminal, receiver) = oneshot::channel();
+        drop(receiver);
+        let active = ActiveUpload {
+            terminal: Some(terminal),
+            cancellation: CancellationToken::new(),
+            task: tokio::spawn(async { Ok(None) }),
+        };
+
+        active
+            .abort(&Url::parse("gs://test-bucket/output.parquet").unwrap())
+            .await
+            .unwrap();
+    }
 }
