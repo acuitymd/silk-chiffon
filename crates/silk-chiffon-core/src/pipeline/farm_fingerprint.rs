@@ -4,13 +4,14 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{Array, AsArray, Int64Array},
+    array::{ArrayAccessor, AsArray, Int64Array},
     datatypes::DataType,
 };
 use datafusion::{
-    common::{Result, exec_err},
+    common::{Result, exec_err, types::logical_string},
     logical_expr::{
-        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+        Coercion, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        TypeSignature, TypeSignatureClass, Volatility,
     },
 };
 
@@ -174,8 +175,6 @@ fn fingerprint64(s: &[u8]) -> u64 {
         return hash_len_33_to_64(s);
     }
 
-    // Over 64 bytes, hash 64-byte blocks while more than 64 bytes remain, then the last 64 bytes.
-    // The state is v, w, x, y and z.
     const SEED: u64 = 81;
     let mut x = SEED;
     let mut y = SEED.wrapping_mul(K1).wrapping_add(113);
@@ -184,62 +183,62 @@ fn fingerprint64(s: &[u8]) -> u64 {
     let mut w = (0_u64, 0_u64);
     x = x.wrapping_mul(K2).wrapping_add(fetch64(s, 0));
 
-    // `(len - 1) / 64` blocks, at least one since `len > 64`: the C++ `do { .. } while (s != end)`.
-    let end = (len - 1) / 64 * 64;
-    let mut at = 0;
-    while at != end {
+    let mut remaining = s;
+    while remaining.len() > 64 {
+        let (block, rest) = remaining.split_at(64);
+        remaining = rest;
         x = x
             .wrapping_add(y)
             .wrapping_add(v.0)
-            .wrapping_add(fetch64(s, at + 8))
+            .wrapping_add(fetch64(block, 8))
             .rotate_right(37)
             .wrapping_mul(K1);
         y = y
             .wrapping_add(v.1)
-            .wrapping_add(fetch64(s, at + 48))
+            .wrapping_add(fetch64(block, 48))
             .rotate_right(42)
             .wrapping_mul(K1);
         x ^= w.1;
-        y = y.wrapping_add(v.0).wrapping_add(fetch64(s, at + 40));
+        y = y.wrapping_add(v.0).wrapping_add(fetch64(block, 40));
         z = z.wrapping_add(w.0).rotate_right(33).wrapping_mul(K1);
-        v = weak_hash_len_32_with_seeds(s, at, v.1.wrapping_mul(K1), x.wrapping_add(w.0));
+        v = weak_hash_len_32_with_seeds(block, 0, v.1.wrapping_mul(K1), x.wrapping_add(w.0));
         w = weak_hash_len_32_with_seeds(
-            s,
-            at + 32,
+            block,
+            32,
             z.wrapping_add(w.1),
-            y.wrapping_add(fetch64(s, at + 16)),
+            y.wrapping_add(fetch64(block, 16)),
         );
         std::mem::swap(&mut z, &mut x);
-        at += 64;
     }
 
+    // For non-multiples of 64, the final window overlaps the preceding block.
+    let tail = &s[len - 64..];
     let mul = K1.wrapping_add((z & 0xff) << 1);
-    let last64 = len - 64;
     w.0 = w.0.wrapping_add(((len - 1) & 63) as u64);
     v.0 = v.0.wrapping_add(w.0);
     w.0 = w.0.wrapping_add(v.0);
     x = x
         .wrapping_add(y)
         .wrapping_add(v.0)
-        .wrapping_add(fetch64(s, last64 + 8))
+        .wrapping_add(fetch64(tail, 8))
         .rotate_right(37)
         .wrapping_mul(mul);
     y = y
         .wrapping_add(v.1)
-        .wrapping_add(fetch64(s, last64 + 48))
+        .wrapping_add(fetch64(tail, 48))
         .rotate_right(42)
         .wrapping_mul(mul);
     x ^= w.1.wrapping_mul(9);
     y = y
         .wrapping_add(v.0.wrapping_mul(9))
-        .wrapping_add(fetch64(s, last64 + 40));
+        .wrapping_add(fetch64(tail, 40));
     z = z.wrapping_add(w.0).rotate_right(33).wrapping_mul(mul);
-    v = weak_hash_len_32_with_seeds(s, last64, v.1.wrapping_mul(mul), x.wrapping_add(w.0));
+    v = weak_hash_len_32_with_seeds(tail, 0, v.1.wrapping_mul(mul), x.wrapping_add(w.0));
     w = weak_hash_len_32_with_seeds(
-        s,
-        last64 + 32,
+        tail,
+        32,
         z.wrapping_add(w.1),
-        y.wrapping_add(fetch64(s, last64 + 16)),
+        y.wrapping_add(fetch64(tail, 16)),
     );
     std::mem::swap(&mut z, &mut x);
     hash_len_16(
@@ -261,15 +260,13 @@ struct FarmFingerprint {
 impl FarmFingerprint {
     fn new() -> Self {
         Self {
-            signature: Signature::uniform(
-                1,
+            // Matching logical types keeps arbitrary binary dictionary values out of UTF-8 casts.
+            signature: Signature::one_of(
                 vec![
-                    DataType::Utf8,
-                    DataType::LargeUtf8,
-                    DataType::Utf8View,
-                    DataType::Binary,
-                    DataType::LargeBinary,
-                    DataType::BinaryView,
+                    TypeSignature::Coercible(vec![Coercion::new_exact(
+                        TypeSignatureClass::Native(logical_string()),
+                    )]),
+                    TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Binary)]),
                 ],
                 Volatility::Immutable,
             ),
@@ -284,6 +281,13 @@ pub(super) fn farm_fingerprint_udf() -> ScalarUDF {
 
 fn signed(bytes: &[u8]) -> i64 {
     fingerprint64(bytes).cast_signed()
+}
+
+fn hash_array<A: ArrayAccessor>(array: A) -> Int64Array
+where
+    A::Item: AsRef<[u8]>,
+{
+    Int64Array::from_unary(array, |value| signed(value.as_ref()))
 }
 
 impl ScalarUDFImpl for FarmFingerprint {
@@ -304,37 +308,14 @@ impl ScalarUDFImpl for FarmFingerprint {
             return exec_err!("farm_fingerprint takes one argument");
         };
         let array = input.to_array(args.number_rows)?;
-        let hashes: Int64Array = match array.data_type() {
-            DataType::Utf8 => array
-                .as_string::<i32>()
-                .iter()
-                .map(|value| value.map(|text| signed(text.as_bytes())))
-                .collect(),
-            DataType::LargeUtf8 => array
-                .as_string::<i64>()
-                .iter()
-                .map(|value| value.map(|text| signed(text.as_bytes())))
-                .collect(),
-            DataType::Utf8View => array
-                .as_string_view()
-                .iter()
-                .map(|value| value.map(|text| signed(text.as_bytes())))
-                .collect(),
-            DataType::Binary => array
-                .as_binary::<i32>()
-                .iter()
-                .map(|value| value.map(signed))
-                .collect(),
-            DataType::LargeBinary => array
-                .as_binary::<i64>()
-                .iter()
-                .map(|value| value.map(signed))
-                .collect(),
-            DataType::BinaryView => array
-                .as_binary_view()
-                .iter()
-                .map(|value| value.map(signed))
-                .collect(),
+        let hashes = match array.data_type() {
+            DataType::Utf8 => hash_array(array.as_string::<i32>()),
+            DataType::LargeUtf8 => hash_array(array.as_string::<i64>()),
+            DataType::Utf8View => hash_array(array.as_string_view()),
+            DataType::Binary => hash_array(array.as_binary::<i32>()),
+            DataType::LargeBinary => hash_array(array.as_binary::<i64>()),
+            DataType::BinaryView => hash_array(array.as_binary_view()),
+            DataType::FixedSizeBinary(_) => hash_array(array.as_fixed_size_binary()),
             other => return exec_err!("farm_fingerprint does not take {other}"),
         };
         Ok(ColumnarValue::Array(Arc::new(hashes)))
@@ -372,6 +353,13 @@ mod tests {
                 "FARM_FINGERPRINT({input:?})"
             );
         }
+    }
+
+    /// Distinct bytes expose an off-by-one in the tail that repeated bytes would hide.
+    #[test]
+    fn overlapping_tail_matches_google_fingerprint64() {
+        let input = (0_u8..=128).collect::<Vec<_>>();
+        assert_eq!(signed(&input), -3_563_574_961_234_704_322);
     }
 
     /// Values BigQuery returns for `FARM_FINGERPRINT(REPEAT('a', n))` over 64 bytes, on both sides
