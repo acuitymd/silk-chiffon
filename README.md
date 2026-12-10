@@ -202,6 +202,11 @@ silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \
 
 The gRPC stream uses the same Application Default Credentials discovery as the HTTP client. Use `--gcs-grpc-endpoint` to target a different gRPC endpoint, such as an emulator together with `--gcs-anonymous`.
 
+In an upload-only benchmark, a `c3d-standard-30` VM in `us-east1` sent synthetic bytes to a US multi-region GCS bucket. The release build had LTO disabled. Each median comes from five timed uploads per writer and size, alternating writer order after a 32 MiB warm-up for each. The test excludes file encoding and optional output digests.
+
+- **128 MiB.** HTTP multipart took 1.05 s. Conditional gRPC streaming took 0.96 s.
+- **512 MiB.** HTTP multipart took 2.46 s. Conditional gRPC streaming took 3.03 s, about 23% longer at the median. The streaming runs ranged from 1.64 s to 3.13 s.
+
 ### List the files and schema written
 
 `--list-outputs` lists completed files with their location, row count, size in bytes (`bytes_written` in JSON), and partition values. `--list-schema` lists the schema shared by the written files, including an empty split. Use either flag on its own or combine them. Choose the report format with `--output-format json` or `--output-format text`. By default, Silk Chiffon prints text to a terminal and uses JSON for redirected output or a listing file.
