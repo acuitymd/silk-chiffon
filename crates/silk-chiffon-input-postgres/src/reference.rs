@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeMap, env::VarError, fmt, net::IpAddr, num::NonZeroU16, path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeMap, env::VarError, fmt, net::IpAddr, path::PathBuf, time::Duration};
 
 use percent_encoding::percent_decode_str;
 use thiserror::Error;
@@ -165,13 +162,13 @@ impl PostgresReference {
             None => return Err(PostgresReferenceError::MissingHost),
         };
         let port = match setting("port", "PGPORT")? {
-            Some((name, port)) => port
-                .parse::<NonZeroU16>()
-                .map_err(|_| PostgresReferenceError::InvalidSetting {
+            Some((name, port)) => parse_integer(&port)
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|port| *port != 0)
+                .ok_or(PostgresReferenceError::InvalidSetting {
                     name,
                     expected: "a number from 1 to 65535",
-                })?
-                .get(),
+                })?,
             None => DEFAULT_PORT,
         };
         let (_, user) = setting("user", "PGUSER")?.ok_or(PostgresReferenceError::MissingUser)?;
@@ -215,14 +212,15 @@ impl PostgresReference {
             (Host::Tcp(_), None) => TlsMode::VerifyFull,
         };
         let connect_timeout = match settings.get("connect_timeout") {
-            Some(seconds) => seconds
-                .parse::<i32>()
-                .map(|seconds| u64::try_from(seconds).ok().filter(|seconds| *seconds > 0))
-                .map_err(|_| PostgresReferenceError::InvalidSetting {
-                    name: "connect_timeout",
-                    expected: "a whole number of seconds, or 0 for no limit",
-                })?
-                .map(Duration::from_secs),
+            Some(seconds) => {
+                let seconds =
+                    parse_integer(seconds).ok_or(PostgresReferenceError::InvalidSetting {
+                        name: "connect_timeout",
+                        expected: "an integer number of seconds, where 0 or less means no limit",
+                    })?;
+                // as in libpq, 0 or a negative number means no limit
+                (seconds > 0).then(|| Duration::from_secs(seconds.unsigned_abs().into()))
+            }
             None => None,
         };
 
@@ -305,6 +303,15 @@ fn parse_parameters(
         }
     }
     Ok(settings)
+}
+
+/// Parses an integer setting as libpq does, which allows whitespace around it.
+fn parse_integer(value: &str) -> Option<i32> {
+    // C's isspace, which also counts the vertical tab that Rust's ASCII whitespace leaves out
+    value
+        .trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .parse()
+        .ok()
 }
 
 fn decode(text: &str) -> Result<String, PostgresReferenceError> {
@@ -637,6 +644,17 @@ mod tests {
         assert_eq!(timeout("0"), Ok(None));
         assert_eq!(timeout("-1"), Ok(None));
         assert!(message(timeout("1.5")).contains("connect_timeout"));
+    }
+
+    #[test]
+    fn integer_settings_allow_whitespace_around_them_as_in_libpq() {
+        let reference = parse_with_env(
+            &format!("{TABLE}?connect_timeout=%0B10%20"),
+            &[("PGUSER", "reader"), ("PGPORT", " 6543\t")],
+        )
+        .unwrap();
+        assert_eq!(reference.port, 6543);
+        assert_eq!(reference.connect_timeout, Some(Duration::from_secs(10)));
     }
 
     #[test]
