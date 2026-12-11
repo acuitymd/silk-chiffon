@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{ArrayAccessor, AsArray, Int64Array},
-    datatypes::DataType,
+    array::{
+        Array, ArrayAccessor, ArrayBuilder, AsArray, Int64Array, Int64Builder, downcast_run_array,
+    },
+    datatypes::{ArrowNativeType, DataType},
 };
 use datafusion::{
     common::{Result, exec_err, types::logical_string},
@@ -287,7 +289,51 @@ fn hash_array<A: ArrayAccessor>(array: A) -> Int64Array
 where
     A::Item: AsRef<[u8]>,
 {
-    Int64Array::from_unary(array, |value| signed(value.as_ref()))
+    let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() > 0) else {
+        return Int64Array::from_unary(array, |value| signed(value.as_ref()));
+    };
+
+    // IPC writers can retain the physical value buffer under the validity bitmap.
+    let mut hashes = vec![0; array.len()];
+    for (start, end) in nulls.valid_slices() {
+        for (slot, index) in hashes[start..end].iter_mut().zip(start..end) {
+            *slot = signed(array.value(index).as_ref());
+        }
+    }
+    Int64Array::new(hashes.into(), Some(nulls.clone()))
+}
+
+fn fingerprint_column(array: &dyn Array) -> Result<Int64Array> {
+    Ok(downcast_run_array! {
+        array => {
+            // Hash each visible run once, even when a batch starts or ends mid-run.
+            let hashes = fingerprint_column(array.values_slice().as_ref())?;
+            if hashes.len() == array.len() {
+                return Ok(hashes);
+            }
+            let mut output = Int64Builder::with_capacity(array.len());
+            for (end, hash) in array.run_ends().sliced_values().zip(&hashes) {
+                let count = end.as_usize() - output.len();
+                match hash {
+                    Some(value) => output.append_value_n(value, count),
+                    None => output.append_nulls(count),
+                }
+            }
+            output.finish()
+        }
+        DataType::Utf8 => hash_array(array.as_string::<i32>()),
+        DataType::LargeUtf8 => hash_array(array.as_string::<i64>()),
+        DataType::Utf8View => hash_array(array.as_string_view()),
+        DataType::Binary => hash_array(array.as_binary::<i32>()),
+        DataType::LargeBinary => hash_array(array.as_binary::<i64>()),
+        DataType::BinaryView => hash_array(array.as_binary_view()),
+        DataType::FixedSizeBinary(_) => hash_array(array.as_fixed_size_binary()),
+        DataType::Dictionary(_, value_type) => {
+            let decoded = arrow::compute::cast(array, value_type)?;
+            fingerprint_column(decoded.as_ref())?
+        }
+        other => return exec_err!("farm_fingerprint does not take {other}"),
+    })
 }
 
 impl ScalarUDFImpl for FarmFingerprint {
@@ -308,16 +354,7 @@ impl ScalarUDFImpl for FarmFingerprint {
             return exec_err!("farm_fingerprint takes one argument");
         };
         let array = input.to_array(args.number_rows)?;
-        let hashes = match array.data_type() {
-            DataType::Utf8 => hash_array(array.as_string::<i32>()),
-            DataType::LargeUtf8 => hash_array(array.as_string::<i64>()),
-            DataType::Utf8View => hash_array(array.as_string_view()),
-            DataType::Binary => hash_array(array.as_binary::<i32>()),
-            DataType::LargeBinary => hash_array(array.as_binary::<i64>()),
-            DataType::BinaryView => hash_array(array.as_binary_view()),
-            DataType::FixedSizeBinary(_) => hash_array(array.as_fixed_size_binary()),
-            other => return exec_err!("farm_fingerprint does not take {other}"),
-        };
+        let hashes = fingerprint_column(array.as_ref())?;
         Ok(ColumnarValue::Array(Arc::new(hashes)))
     }
 }
@@ -328,6 +365,58 @@ mod google_vectors;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_values_have_zero_hash_slots() {
+        use arrow::{
+            array::{Array, StringArray},
+            buffer::NullBuffer,
+        };
+
+        let input = StringArray::from(vec!["prefix", "", "masked", "hello world"]);
+        let (offsets, bytes, _) = input.into_parts();
+        let validity = NullBuffer::from(vec![true, true, false, true]);
+        let sliced = StringArray::new(offsets, bytes, Some(validity)).slice(1, 3);
+        let hashes = hash_array(&sliced);
+
+        assert!(hashes.is_null(1));
+        assert_eq!(
+            hashes.values().as_ref(),
+            &[signed(b""), 0, signed(b"hello world")]
+        );
+    }
+
+    #[test]
+    fn fingerprint_sliced_binary_runs() {
+        use arrow::{
+            array::{BinaryDictionaryBuilder, Int16Array, RunArray},
+            datatypes::{Int16Type, Int32Type},
+        };
+
+        let mut dictionary = BinaryDictionaryBuilder::<Int32Type>::new();
+        dictionary.append(b"outside").unwrap();
+        dictionary.append(b"left").unwrap();
+        dictionary.append_null();
+        dictionary.append([0xff]).unwrap();
+        let runs = RunArray::<Int16Type>::try_new(
+            &Int16Array::from(vec![2, 5, 7, 12]),
+            &dictionary.finish(),
+        )
+        .unwrap();
+
+        let hashes = fingerprint_column(&runs.slice(4, 5)).unwrap();
+        assert_eq!(
+            hashes.iter().collect::<Vec<_>>(),
+            [
+                Some(signed(b"left")),
+                None,
+                None,
+                Some(signed(&[0xff])),
+                Some(signed(&[0xff])),
+            ]
+        );
+        assert_eq!(&hashes.values()[1..3], &[0, 0]);
+    }
 
     /// Values BigQuery returns for `FARM_FINGERPRINT`, one for each length branch of the hash.
     #[test]

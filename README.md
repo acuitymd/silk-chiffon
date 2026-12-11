@@ -232,6 +232,14 @@ Each digest of a file is computed in write order on one core at a time, and the 
 
 With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB. Both runs used `--to-many`, and no `--to` run was measured.
 
+### Stop a transform
+
+On Unix, SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. If a writer receives the interruption while reading batches, it aborts the unfinished upload. For a local output, this removes the staging file, such as `<file>#1`. A writer already finalizing an output can still complete it. Completed files stay, and `--list-outputs` names them.
+
+After cleanup, the command ends with the same signal. A shell reports status 130 for SIGINT or 143 for SIGTERM. Ctrl-C also stops a foreground Bash script waiting for the transform when both receive SIGINT and the script uses Bash's default handling. If stderr is blocked, the command still exits by signal and may omit the error message.
+
+If the kernel delivers a second signal while the transform is handling the first, the process ends with the second signal and leaves whatever cleanup has yet to remove. A signal that the process already ignores stays ignored. This includes SIGINT for a command that a shell script starts in the background with job control disabled. Only `transform` installs these handlers.
+
 ### Reshape with SQL
 
 `--query` runs a DataFusion query over the input, which is registered as a table named `data`. Filter it, or re-cast a column's type and keep the rest:
@@ -253,6 +261,19 @@ Besides DataFusion's functions, a query can call `farm_fingerprint(value)`, whic
 silk-chiffon transform --from orders.parquet --to-many 'bucket={{bucket}}.parquet' --by bucket \
   --query "SELECT *, abs(farm_fingerprint(order_id)) % 300 AS bucket FROM data"
 ```
+
+A null key produces a null fingerprint. For run-end encoded binary keys, the function hashes each visible non-null run once and repeats the result for the rows in that run.
+
+<details>
+<summary>Fingerprint performance on 64-byte binary keys</summary>
+
+With four identical keys per run, hashing the encoded values took 2.89 ns/row on an AMD EPYC 9B14 and 3.22 ns/row on a 7B13. Expanding the keys before hashing took 13.46 and 14.34 ns/row, respectively.
+
+For flat arrays, skipping nulls took 7.64 ns/row on the 9B14 at 1% nulls and 4.47 ns/row at 50% nulls. Hashing every slot and then clearing the null results took 6.47 and 6.90 ns/row at the same null rates.
+
+These are median times for an in-memory batch of 8,195 synthetic keys on one pinned x86-64 vCPU, with 21 samples per case. Timing includes producing the Arrow result array. SQL planning and file I/O are outside the timed region.
+
+</details>
 
 ### Tune the Parquet output
 
