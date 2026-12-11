@@ -67,7 +67,7 @@ use super::analysis::RowGroupAnalyzer;
 use super::config::{ColumnPolicies, PipelineConfig};
 use super::encoding::build_row_group_properties;
 use super::{PipelineCancelled, PipelineTaskScope};
-use crate::output::OutputRuntimes;
+use crate::{interval::IntervalColumns, output::OutputRuntimes};
 
 pub(super) struct PipelineSetup {
     pub(super) writer: BlockingObjectUploadWriter,
@@ -88,7 +88,9 @@ pub(crate) struct RowGroupWork {
 
 /// What every row group of a file is encoded with.
 pub(crate) struct RowGroupEncoding {
+    /// The schema of the batches after `interval_columns` has converted them.
     schema: SchemaRef,
+    interval_columns: IntervalColumns,
     parquet_schema: SchemaDescPtr,
     base_props: WriterPropertiesPtr,
     config: PipelineConfig,
@@ -104,11 +106,18 @@ impl RowGroupEncoding {
         base_props: WriterPropertiesPtr,
         config: PipelineConfig,
     ) -> Self {
+        let interval_columns = IntervalColumns::new(&schema, !config.skip_arrow_metadata);
+        let schema = if interval_columns.is_empty() {
+            schema
+        } else {
+            Arc::new(interval_columns.stored_schema(&schema))
+        };
         let policies = ColumnPolicies::resolve(&schema, &config);
         let columns = policies.columns_needing_analysis();
         Self {
             analyzer: (!columns.is_empty()).then(|| RowGroupAnalyzer::new(columns)),
             schema,
+            interval_columns,
             parquet_schema,
             base_props,
             config,
@@ -475,11 +484,16 @@ async fn encode_row_group(
     scope: PipelineTaskScope,
 ) -> Result<EncodedRowGroup> {
     let RowGroupWork {
-        batches,
+        mut batches,
         num_rows,
         encoding,
     } = work;
 
+    if !encoding.interval_columns.is_empty() {
+        for batch in &mut batches {
+            *batch = encoding.interval_columns.convert(batch)?;
+        }
+    }
     let analysis = match &encoding.analyzer {
         Some(analyzer) => analyzer.analyze(&batches, &encoding_handle, &scope).await?,
         None => HashMap::new(),

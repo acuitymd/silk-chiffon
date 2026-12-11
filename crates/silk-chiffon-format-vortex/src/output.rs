@@ -7,7 +7,11 @@
 use std::{fmt, io, sync::Arc};
 
 use anyhow::{Error, Result, anyhow};
-use arrow::{array::RecordBatch, compute::BatchCoalescer, datatypes::SchemaRef};
+use arrow::{
+    array::RecordBatch,
+    compute::BatchCoalescer,
+    datatypes::{Schema, SchemaRef},
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Sink as FuturesSink, SinkExt, stream};
@@ -17,7 +21,7 @@ use silk_chiffon_core::{
 use silk_chiffon_storage::{ObjectUpload, ObjectUploadTask, PreparedOutputTarget};
 use tokio::sync::mpsc;
 use vortex::{
-    array::{ArrayRef, stream::ArrayStreamAdapter},
+    array::{ArrayRef, dtype::DType, stream::ArrayStreamAdapter},
     arrow::ArrowSessionExt,
     file::WriteOptionsSessionExt,
     io::{IoBuf, VortexWrite},
@@ -60,9 +64,8 @@ struct OutputBinding {
 #[async_trait]
 impl SinkBinding for OutputBinding {
     fn output_schema(&self, projected_schema: SchemaRef) -> Result<SchemaRef> {
-        let arrow = self.session.arrow();
-        let dtype = arrow.from_arrow_schema(&projected_schema)?;
-        Ok(Arc::new(arrow.to_arrow_schema(&dtype)?))
+        let dtype = vortex_dtype(&self.session, &projected_schema)?;
+        Ok(Arc::new(self.session.arrow().to_arrow_schema(&dtype)?))
     }
 
     async fn open_sink(
@@ -97,21 +100,17 @@ impl Sink {
         queue_depth: usize,
         session: VortexSession,
     ) -> Result<Self> {
+        // before the writer starts, so that a type that Vortex cannot store is the only error
+        let dtype = vortex_dtype(&session, &schema)?;
         let coalescer = BatchCoalescer::new(Arc::clone(&schema), record_batch_size);
         let (sender, receiver) = mpsc::channel(queue_depth);
         let mut upload = ObjectUpload::new(target);
         let writer = UploadWriter::new(upload.writer()?, upload.part_size().get());
-        let writer_schema = Arc::clone(&schema);
         let writer_session = session.clone();
         let task = ObjectUploadTask::spawn("Vortex writer", upload, move |cancellation| {
             tokio::spawn(async move {
                 cancellation
-                    .run_until_cancelled(write_file(
-                        writer,
-                        writer_schema,
-                        receiver,
-                        writer_session,
-                    ))
+                    .run_until_cancelled(write_file(writer, dtype, receiver, writer_session))
                     .await
                     .ok_or_else(|| anyhow!("Vortex writer was cancelled"))?
             })
@@ -184,14 +183,13 @@ impl Drop for Sink {
 
 async fn write_file<W>(
     writer: UploadWriter<W>,
-    schema: SchemaRef,
+    dtype: DType,
     mut receiver: mpsc::Receiver<ArrayRef>,
     session: VortexSession,
 ) -> Result<()>
 where
     W: FuturesSink<Bytes, Error = futures::channel::mpsc::SendError> + Send + Unpin,
 {
-    let dtype = session.arrow().from_arrow_schema(&schema)?;
     let arrays = ArrayStreamAdapter::new(
         dtype,
         stream::poll_fn(move |context| receiver.poll_recv(context).map(|item| item.map(Ok))),
@@ -202,6 +200,21 @@ where
         .await
         .map_err(|error| anyhow!("failed to write Vortex file: {error}"))?;
     Ok(())
+}
+
+/// Converts `schema` to the type of a Vortex file, and names the column whose type Vortex can't store.
+fn vortex_dtype(session: &VortexSession, schema: &Schema) -> Result<DType> {
+    let arrow = session.arrow();
+    arrow.from_arrow_schema(schema).map_err(|error| {
+        match schema
+            .fields()
+            .iter()
+            .find(|field| arrow.from_arrow_field(field).is_err())
+        {
+            Some(field) => anyhow!("Vortex cannot store column '{}': {error}", field.name()),
+            None => error.into(),
+        }
+    })
 }
 
 /// Adapts Vortex's async byte writer to one storage-owned object upload.
@@ -400,6 +413,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file.row_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_column_that_vortex_cannot_store_is_named_before_anything_is_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.vortex");
+        let binding = output_binding(&config(OpenSinkMode::OneAtATime), &state(&[]));
+        let schema = Arc::new(Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+            arrow::datatypes::Field::new(
+                "wait",
+                arrow::datatypes::DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano),
+                true,
+            ),
+        ]));
+
+        let error = binding
+            .open_sink(prepared_local_output_target(&path), schema)
+            .await
+            .err()
+            .unwrap();
+
+        assert!(
+            format!("{error:#}").starts_with("Vortex cannot store column 'wait': "),
+            "{error:#}"
+        );
+        assert!(!path.exists());
     }
 
     async fn controlled_target(storage: &StorageSession, name: &str) -> PreparedOutputTarget {

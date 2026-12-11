@@ -5,6 +5,7 @@ members = [
   "crates/silk-chiffon-format-parquet",
   "crates/silk-chiffon-format-vortex",
   "crates/silk-chiffon-input-bigquery",
+  "crates/silk-chiffon-input-postgres",
   "crates/silk-chiffon-inspection-output",
   "crates/silk-chiffon-storage",
   "crates/silk-chiffon-test-support",
@@ -31,7 +32,7 @@ glob = "^0.3.4"
 humantime = "^2.4.0"
 object_store = { version = "^0.14.2", default-features = false }
 parking_lot = "^0.13.0"
-serde_json = "^1.0.154"
+serde_json = "^1.0.157"
 thiserror = "^2.0.21"
 tokio-util = { version = "^0.7.20", features = ["rt"] }
 url = "^2.5.9"
@@ -67,17 +68,18 @@ lru = "^0.19.2"
 mimalloc = "^0.1.52"
 owo-colors = "^4.4.2"
 percent-encoding = "^2.3.2"
-serde = { version = "^1.0.229", features = ["derive"] }
+serde = { version = "^1.0.230", features = ["derive"] }
 serde_json.workspace = true
 silk-chiffon-core = { path = "crates/silk-chiffon-core" }
 silk-chiffon-format-arrow = { path = "crates/silk-chiffon-format-arrow" }
 silk-chiffon-format-parquet = { path = "crates/silk-chiffon-format-parquet" }
 silk-chiffon-format-vortex = { path = "crates/silk-chiffon-format-vortex" }
 silk-chiffon-input-bigquery = { path = "crates/silk-chiffon-input-bigquery", optional = true }
+silk-chiffon-input-postgres = { path = "crates/silk-chiffon-input-postgres", optional = true }
 silk-chiffon-inspection-output = { path = "crates/silk-chiffon-inspection-output" }
 silk-chiffon-storage = { path = "crates/silk-chiffon-storage", default-features = false }
 strum_macros = "^0.28.0"
-sysinfo = "^0.40.4"
+sysinfo = "^0.40.5"
 tabled = { version = "^0.22.0", features = ["ansi"] }
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["rt-multi-thread", "macros", "io-util", "fs", "sync", "signal"] }
@@ -94,12 +96,13 @@ chrono = "^0.4.45"
 chrono-tz = "^0.10.4"
 
 [features]
-default = ["local-bare-paths", "gcs", "s3", "bigquery"]
+default = ["local-bare-paths", "gcs", "s3", "bigquery", "postgres"]
 bigquery = ["dep:silk-chiffon-input-bigquery"]
 bigquery-integration-tests = ["bigquery", "local-bare-paths", "silk-chiffon-input-bigquery/integration-test-support"]
 gcs = ["silk-chiffon-storage/gcs"]
 local = ["silk-chiffon-storage/local"]
 local-bare-paths = ["local", "silk-chiffon-storage/local-bare-paths"]
+postgres = ["dep:silk-chiffon-input-postgres"]
 s3 = ["silk-chiffon-storage/s3"]
 # generates docs/CLI.md from the clap definitions; kept optional so clap-markdown
 # stays out of the release binary. Run `just docs` (or `just verify`).
@@ -111,7 +114,7 @@ async-trait.workspace = true
 axum = "^0.8.9"
 bytes = "^1.12.2"
 criterion = { version = "^0.8.2", features = ["html_reports"] }
-http = "^1.5.0"
+http = "^1.6.0"
 humantime.workspace = true
 md-5 = "^0.11.0"
 object_store.workspace = true
@@ -122,6 +125,7 @@ prost-types = "^0.14.6"
 rand = "^0.10.4"
 silk-chiffon-test-support = { path = "crates/silk-chiffon-test-support" }
 tempfile = "^3.27.0"
+tokio-postgres = "^0.7.19"
 tonic = { version = "^0.14.9", features = ["router"] }
 tonic-prost = "^0.14.9"
 
@@ -136,6 +140,10 @@ required-features = ["bigquery-integration-tests"]
 [[test]]
 name = "cloud_live_soak"
 required-features = ["bigquery", "gcs", "s3"]
+
+[[test]]
+name = "postgres_transform"
+required-features = ["local-bare-paths", "postgres"]
 
 [[example]]
 name = "gen-docs"

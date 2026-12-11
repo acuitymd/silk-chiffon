@@ -22,9 +22,9 @@ clap.workspace = true
 datafusion = { workspace = true, features = ["default"] }
 futures.workspace = true
 google-cloud-auth = "=1.19.0"
-http = "^1.5.0"
+http = "^1.6.0"
 humantime.workspace = true
-hyper = { version = "^1.13.0", default-features = false, features = ["client", "http1", "http2"] }
+hyper = { version = "^1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 # no default features: they include `safe-encode` and `safe-decode`, which would
 # also switch arrow-ipc and parquet to the slower implementation they opted out of
 lz4_flex = { version = "^0.14.2", default-features = false, features = ["frame", "std"] }
@@ -33,7 +33,7 @@ prost = "^0.14.6"
 prost-types = "^0.14.6"
 rand = "^0.10.4"
 reqwest = { version = "^0.13.5", default-features = false, features = ["http2", "rustls"] }
-sha2 = { version = "^0.11.2", default-features = false }
+sha2 = { version = "^0.11.3", default-features = false }
 silk-chiffon-core = { path = "../silk-chiffon-core" }
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["rt", "sync", "time"] }

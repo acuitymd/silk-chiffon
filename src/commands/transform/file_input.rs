@@ -3,7 +3,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow};
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
 use silk_chiffon_core::{FormatInputVariant, TransformBinding, TransformBindings};
-use silk_chiffon_storage::{InputObject, LocationInput, LocationPattern, StorageSession};
+use silk_chiffon_storage::{
+    InputObject, LocationInput, LocationPattern, StorageSession, redact_passwords,
+};
 
 /// Command-scoped file input behavior over bound storage and format state.
 pub(super) struct FileInputPreparer<'a> {
@@ -29,8 +31,10 @@ impl<'a> FileInputPreparer<'a> {
     }
 
     pub(super) async fn prepare_exact(&self, reference: &str) -> Result<Arc<dyn TableProvider>> {
-        let location = LocationInput::parse(reference)
-            .with_context(|| format!("while parsing exact file input {reference:?}"))?;
+        let location = LocationInput::parse(reference).with_context(|| {
+            let reference = redact_passwords(reference);
+            format!("while parsing exact file input {reference:?}")
+        })?;
         let object = self
             .storage
             .lookup_input(&location)
@@ -50,8 +54,10 @@ impl<'a> FileInputPreparer<'a> {
     ) -> Result<Vec<Arc<dyn TableProvider>>> {
         let mut providers = Vec::new();
         for pattern in patterns {
-            let location_pattern = LocationPattern::parse(pattern)
-                .with_context(|| format!("while parsing file input pattern {pattern:?}"))?;
+            let location_pattern = LocationPattern::parse(pattern).with_context(|| {
+                let pattern = redact_passwords(pattern);
+                format!("while parsing file input pattern {pattern:?}")
+            })?;
             let mut objects = self
                 .storage
                 .expand_input_pattern(&location_pattern)
