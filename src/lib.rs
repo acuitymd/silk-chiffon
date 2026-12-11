@@ -1,6 +1,9 @@
 mod commands;
+mod interrupt;
 mod registration;
 mod system_memory;
+
+pub use interrupt::Interrupted;
 
 use anyhow::{Result, anyhow};
 use camino::Utf8PathBuf;

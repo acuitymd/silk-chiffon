@@ -1,11 +1,42 @@
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
 use anyhow::Result;
 use mimalloc::MiMalloc;
-use silk_chiffon::{Cli, Command};
+use silk_chiffon::{Cli, Command, Interrupted};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    let Err(error) = run() else {
+        return ExitCode::SUCCESS;
+    };
+    let interrupted = error.downcast_ref::<Interrupted>().or_else(|| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Interrupted>())
+    });
+    if let Some(&interrupted) = interrupted {
+        // Give stderr a chance to drain without letting it prevent exit by signal.
+        let (reported, done) = mpsc::channel();
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = writeln!(io::stderr().lock(), "Error: {error:?}");
+            let _ = reported.send(());
+        });
+        let _ = done.recv_timeout(Duration::from_millis(250));
+        interrupted.raise();
+    }
+    eprintln!("Error: {error:?}");
+    ExitCode::FAILURE
+}
+
+fn run() -> Result<()> {
     #[cfg(unix)]
     raise_open_file_limit();
 
