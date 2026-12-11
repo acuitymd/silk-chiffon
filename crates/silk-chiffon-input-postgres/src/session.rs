@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
+use postgres_rustls::MakeTlsConnector;
 use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
 use tokio_postgres::{
     Client, Config, NoTls, Socket,
@@ -9,7 +10,6 @@ use tokio_postgres::{
     error::SqlState,
     tls::{MakeTlsConnect, TlsConnect},
 };
-use tokio_postgres_rustls_improved::MakeRustlsConnect;
 
 use crate::{
     limit::CountedConnection,
@@ -39,7 +39,7 @@ pub(crate) struct Session {
     /// reported it.
     connection: Mutex<Option<ConnectionTask>>,
     /// A cancel request needs this, because it opens its own connection.
-    tls: Option<MakeRustlsConnect>,
+    tls: Option<MakeTlsConnector>,
     enable_row_security: bool,
 }
 

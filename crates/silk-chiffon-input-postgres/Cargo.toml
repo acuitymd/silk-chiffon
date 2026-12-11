@@ -21,13 +21,13 @@ futures.workspace = true
 parking_lot.workspace = true
 percent-encoding = "^2.3.2"
 postgres-protocol = "^0.6.13"
+postgres_rustls = "^0.1.6"
 rustls = "^0.23.48"
 rustls-platform-verifier = "^0.7.1"
 silk-chiffon-core = { path = "../silk-chiffon-core" }
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["net", "rt", "sync", "time"] }
 tokio-postgres = "^0.7.19"
-tokio-postgres-rustls-improved = { version = "^0.17.1", default-features = false, features = ["aws-lc-rs"] }
 url.workspace = true
 
 [dev-dependencies]

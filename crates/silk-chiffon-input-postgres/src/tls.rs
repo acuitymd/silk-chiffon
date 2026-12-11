@@ -3,6 +3,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
+use postgres_rustls::{MakeTlsConnector, tokio_rustls::TlsConnector};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
@@ -17,12 +18,11 @@ use rustls::{
     server::ParsedCertificate,
 };
 use rustls_platform_verifier::Verifier;
-use tokio_postgres_rustls_improved::MakeRustlsConnect;
 
 use crate::reference::{TlsMode, TlsSettings};
 
 /// Returns `None` if the connection does not use TLS.
-pub(crate) fn connector(settings: &TlsSettings) -> Result<Option<MakeRustlsConnect>> {
+pub(crate) fn connector(settings: &TlsSettings) -> Result<Option<MakeTlsConnector>> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let roots = match &settings.root_certificate {
         Some(path) if settings.mode != TlsMode::Disable => Some(
@@ -54,7 +54,9 @@ pub(crate) fn connector(settings: &TlsSettings) -> Result<Option<MakeRustlsConne
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok(Some(MakeRustlsConnect::new(config)))
+    Ok(Some(MakeTlsConnector::new(TlsConnector::from(Arc::new(
+        config,
+    )))))
 }
 
 fn read_roots(path: &Path) -> Result<RootCertStore> {
