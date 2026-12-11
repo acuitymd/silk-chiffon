@@ -2248,8 +2248,8 @@ mod tests {
         }
     }
 
-    /// Forwards one connection to the server, and holds back a message of the client that contains
-    /// `held` until `delay` has passed.
+    /// Forwards one connection to the server, and holds back what the client sends from `held` on
+    /// until `delay` has passed.
     async fn hold_back(held: &[u8], delay: Duration, client: &mut TcpStream, server_port: u16) {
         let mut server = TcpStream::connect(("127.0.0.1", server_port))
             .await
@@ -2263,7 +2263,13 @@ mod tests {
                 if from_client.read_buf(&mut received).await.unwrap() == 0 {
                     return;
                 }
-                if received.windows(held.len()).any(|bytes| bytes == held) {
+                // The client can write other messages along with `held`, such as the `Close` of the
+                // COPY's statement. Held too, they would get the server's error instead of `held`.
+                if let Some(start) = received.windows(held.len()).position(|bytes| bytes == held) {
+                    if to_server.write_all(&received[..start]).await.is_err() {
+                        return;
+                    }
+                    received.drain(..start);
                     sleep(delay).await;
                 }
                 if to_server.write_all(&received).await.is_err() {
@@ -2363,9 +2369,9 @@ mod tests {
         reference.port = proxy.local_addr().unwrap().port();
         let proxy = tokio::spawn(async move {
             let (mut client, _) = proxy.accept().await.unwrap();
-            // the statement that follows the COPY
-            let check = b"SELECT 1\0";
-            hold_back(check, Duration::from_secs(3), &mut client, server_port).await;
+            // the query that follows the COPY: its type, its length, and its text
+            let check = [b"Q".as_slice(), &13_u32.to_be_bytes(), b"SELECT 1\0"].concat();
+            hold_back(&check, Duration::from_secs(3), &mut client, server_port).await;
         });
 
         let table = open_reference(reference).await.unwrap();
