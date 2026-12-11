@@ -1,10 +1,18 @@
-use arrow::array::{Array, Int32Array, Int64Array, NullArray, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{
+    Array, ArrayRef, DictionaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, NullArray, RecordBatch, StringArray, StructArray,
+};
+use arrow::compute::concat_batches;
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type, Schema};
 use camino::Utf8PathBuf;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::SortingColumn;
+use parquet::file::properties::WriterProperties;
 use silk_chiffon::{Cli, Command};
 use silk_chiffon_core::{PresentationMode, QueryDialect};
 use silk_chiffon_test_support::{TestBatch, TestExtract, TestFile};
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -4144,5 +4152,218 @@ async fn sorted_output_is_byte_identical_across_input_batching_and_partitions() 
             outputs[0].len(),
             outputs[1].len()
         );
+    }
+}
+
+#[tokio::test]
+async fn parquet_input_keeps_nan_in_a_column_where_every_other_value_is_equal() {
+    type Half = <Float16Type as ArrowPrimitiveType>::Native;
+    let temp_dir = TempDir::new().unwrap();
+    let arrow = temp_dir.path().join("input.arrow");
+    let parquet = temp_dir.path().join("input.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let dictionary = DictionaryArray::new(
+        Int32Array::from(vec![0, 1, 0]),
+        Arc::new(Float64Array::from(vec![1.0, f64::NAN])),
+    );
+    let batch = RecordBatch::try_from_iter([
+        (
+            "half",
+            Arc::new(Float16Array::from(vec![Half::ONE, Half::NAN, Half::ONE])) as ArrayRef,
+        ),
+        (
+            "single",
+            Arc::new(Float32Array::from(vec![1.0, f32::NAN, 1.0])),
+        ),
+        (
+            "double",
+            Arc::new(Float64Array::from(vec![1.0, f64::NAN, 1.0])),
+        ),
+        ("dictionary", Arc::new(dictionary)),
+    ])
+    .unwrap();
+    TestFile::write_arrow_batch(&arrow, &batch);
+    let path = |path: &Path| path.to_string_lossy().to_string();
+    run_transform(TestTransformCommand {
+        from: Some(path(&arrow)),
+        to: Some(path(&parquet)),
+        // keeps the dictionary
+        ..transform_defaults_with(["--parquet-arrow-metadata"])
+    })
+    .await
+    .unwrap();
+
+    let largest =
+        "SELECT max(half) AS half, max(single) AS single, max(double) AS double FROM data";
+    // NaN is larger than every number
+    let filter =
+        "SELECT half, single, double FROM data WHERE half > 1 AND single > 1 AND double > 1";
+    let nan = batch.slice(1, 1).project(&[0, 1, 2]).unwrap();
+    for (query, expected) in [
+        (None, batch),
+        (Some(largest), nan.clone()),
+        (Some(filter), nan),
+    ] {
+        run_transform(TestTransformCommand {
+            from: Some(path(&parquet)),
+            to: Some(path(&output)),
+            query: query.map(str::to_owned),
+            overwrite: true,
+            ..transform_defaults()
+        })
+        .await
+        .unwrap();
+        let batches = TestFile::read_arrow_auto(&output);
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        // arrays with the same NaN are equal
+        assert_eq!(actual.columns(), expected.columns(), "{query:?}");
+    }
+}
+
+#[tokio::test]
+async fn sorting_several_sorted_parquet_files_puts_nan_last() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = |name: &str| temp_dir.path().join(name).to_string_lossy().to_string();
+    for (name, values) in [("a", [1.0, f64::NAN]), ("b", [2.0, 3.0])] {
+        let arrow = path(&format!("{name}.arrow"));
+        let values = Arc::new(Float64Array::from(values.to_vec())) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        TestFile::write_arrow_batch(Path::new(&arrow), &batch);
+        run_transform(TestTransformCommand {
+            from: Some(arrow),
+            to: Some(path(&format!("{name}.parquet"))),
+            sort_by: Some("value".to_owned()),
+            ..transform_defaults_with(["--parquet-sorted-metadata"])
+        })
+        .await
+        .unwrap();
+    }
+
+    let output = path("output.arrow");
+    run_transform(TestTransformCommand {
+        patterns: vec![path("*.parquet")],
+        to: Some(output.clone()),
+        sort_by: Some("value".to_owned()),
+        ..transform_defaults()
+    })
+    .await
+    .unwrap();
+
+    let batches = TestFile::read_arrow_auto(Path::new(&output));
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    let expected = Float64Array::from(vec![1.0, 2.0, 3.0, f64::NAN]);
+    assert_eq!(actual["value"].as_ref(), &expected as &dyn Array);
+}
+
+#[tokio::test]
+async fn sorting_a_file_we_sorted_by_a_column_after_a_struct_sorts_it() {
+    let temp_dir = TempDir::new().unwrap();
+    let arrow = temp_dir.path().join("input.arrow");
+    let parquet = temp_dir.path().join("sorted.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let ints = |values: [i64; 4]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let fields = ["a", "b"].map(|name| Arc::new(Field::new(name, DataType::Int64, true)));
+    let s = StructArray::from(vec![
+        (Arc::clone(&fields[0]), ints([1, 2, 3, 4])),
+        (Arc::clone(&fields[1]), ints([1, 2, 3, 4])),
+    ]);
+    // the leaf columns are s.a, s.b, x, and y, so y is the fourth and x the third
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(s) as ArrayRef),
+        ("x", ints([3, 4, 1, 2])),
+        ("y", ints([1, 2, 3, 4])),
+    ])
+    .unwrap();
+    TestFile::write_arrow_batch(&arrow, &batch);
+    let path = |path: &Path| path.to_string_lossy().to_string();
+    for (from, to, sort_by) in [(&arrow, &parquet, "y"), (&parquet, &output, "x")] {
+        run_transform(TestTransformCommand {
+            from: Some(path(from)),
+            to: Some(path(to)),
+            sort_by: Some(sort_by.to_owned()),
+            ..transform_defaults_with(["--parquet-sorted-metadata"])
+        })
+        .await
+        .unwrap();
+    }
+
+    let batches = TestFile::read_arrow_auto(&output);
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(&actual["x"], &ints([1, 2, 3, 4]));
+}
+
+/// Writes a Parquet file with two row groups of two rows. Each one declares the sorting columns, which
+/// are indexes of leaf columns.
+fn write_sorted_row_groups(path: &Path, batch: &RecordBatch, sorting_columns: &[i32]) {
+    let sorting_columns: Vec<_> = sorting_columns
+        .iter()
+        .map(|&column_idx| SortingColumn {
+            column_idx,
+            descending: false,
+            nulls_first: false,
+        })
+        .collect();
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .set_sorting_columns(Some(sorting_columns.clone()))
+        .build();
+    let file = std::fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(properties)).unwrap();
+    writer.write(batch).unwrap();
+    let metadata = writer.close().unwrap();
+    assert_eq!(metadata.num_row_groups(), 2);
+    for row_group in metadata.row_groups() {
+        assert_eq!(row_group.sorting_columns(), Some(&sorting_columns));
+    }
+}
+
+#[tokio::test]
+async fn sorting_a_parquet_file_does_not_rely_on_the_order_within_row_groups() {
+    let temp_dir = TempDir::new().unwrap();
+    let parquet = temp_dir.path().join("input.parquet");
+    let output = temp_dir.path().join("output.arrow");
+    let ints = |values: [i64; 4]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+    let nested = |name: &str| {
+        let field = Arc::new(Field::new(name, DataType::Int64, true));
+        Arc::new(StructArray::from(vec![(field, ints([1, 2, 3, 4]))])) as ArrayRef
+    };
+    // the leaf columns are x and the field of s
+    let cases = [
+        (
+            "row groups overlap",
+            ints([1, 4, 2, 3]),
+            nested("y"),
+            vec![0],
+        ),
+        (
+            "sorted by s.x, not x",
+            ints([3, 4, 1, 2]),
+            nested("x"),
+            vec![1],
+        ),
+        (
+            "sorted by s.y before x",
+            ints([3, 4, 1, 2]),
+            nested("y"),
+            vec![1, 0],
+        ),
+    ];
+    for (name, x, s, sorting_columns) in cases {
+        let batch = RecordBatch::try_from_iter([("x", x), ("s", s)]).unwrap();
+        write_sorted_row_groups(&parquet, &batch, &sorting_columns);
+
+        run_transform(TestTransformCommand {
+            from: Some(parquet.to_string_lossy().to_string()),
+            to: Some(output.to_string_lossy().to_string()),
+            sort_by: Some("x".to_owned()),
+            overwrite: true,
+            ..transform_defaults()
+        })
+        .await
+        .unwrap();
+
+        let batches = TestFile::read_arrow_auto(&output);
+        let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(&actual["x"], &ints([1, 2, 3, 4]), "{name}");
     }
 }
