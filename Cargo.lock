@@ -5334,6 +5334,7 @@ dependencies = [
  "clap",
  "datafusion",
  "futures",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "postgres-protocol",
  "rand 0.10.4",

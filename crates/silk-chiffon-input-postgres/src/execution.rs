@@ -1,9 +1,6 @@
 //! The DataFusion plan that reads a Postgres source.
 
-use std::{
-    fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::{fmt, sync::Arc};
 
 use anyhow::Result;
 use arrow::{array::RecordBatch, datatypes::SchemaRef};
@@ -22,6 +19,7 @@ use datafusion::{
     },
 };
 use futures::{TryFutureExt, stream};
+use parking_lot::Mutex;
 use tokio_postgres::types::Type;
 
 use crate::{
@@ -145,7 +143,7 @@ impl ExecutionPlan for PostgresReadExec {
         let batches = async move {
             let session = match &idle_session {
                 Some(idle) => {
-                    let idle = lock(idle).take();
+                    let idle = idle.lock().take();
                     Some(match idle {
                         Some(session) => session,
                         None => {
@@ -227,7 +225,7 @@ impl BatchReader {
                 self.copy = None;
                 let session = self.session.take();
                 if let Some(idle) = &self.idle_session {
-                    *lock(idle) = session;
+                    *idle.lock() = session;
                 } else if let Some(session) = session.and_then(Arc::into_inner) {
                     // before the stream ends, so that the next read can use its connection
                     session.close().await;
@@ -236,10 +234,6 @@ impl BatchReader {
         }
         Ok(None)
     }
-}
-
-fn lock(session: &IdleSession) -> MutexGuard<'_, Option<Arc<Session>>> {
-    session.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn external_error(error: impl Into<anyhow::Error>) -> DataFusionError {

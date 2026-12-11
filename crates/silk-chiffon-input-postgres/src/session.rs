@@ -1,8 +1,7 @@
 //! Connections to Postgres.
 
-use std::sync::{Mutex, PoisonError};
-
 use anyhow::{Context, Result, anyhow};
+use parking_lot::Mutex;
 use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
 use tokio_postgres::{
     Client, Config, NoTls, Socket,
@@ -115,11 +114,7 @@ impl Session {
             Err(error) => error,
         };
         if error.is_closed() && self.client.is_closed() {
-            let connection = self
-                .connection
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let connection = self.connection.lock().take();
             if let Some(connection) = connection
                 && let Ok(Err(reason)) = connection.await
             {
@@ -153,11 +148,7 @@ impl Session {
     /// The session must not be running a statement.
     pub(crate) async fn close(self) {
         drop(self.client);
-        let connection = self
-            .connection
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(connection) = connection {
+        if let Some(connection) = self.connection.into_inner() {
             // the session is no longer needed, so it does not matter how the connection ended
             let _ = connection.await;
         }

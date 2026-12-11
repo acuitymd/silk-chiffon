@@ -18,6 +18,7 @@ async-trait.workspace = true
 clap.workspace = true
 datafusion = { workspace = true, features = ["sql"] }
 futures.workspace = true
+parking_lot.workspace = true
 percent-encoding = "^2.3.2"
 postgres-protocol = "^0.6.13"
 rustls = "^0.23.48"
