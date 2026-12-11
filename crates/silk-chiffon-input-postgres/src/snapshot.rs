@@ -114,12 +114,8 @@ impl SourceSnapshot {
         };
         match session {
             Ok(session) => Ok(Some(session)),
-            Err(error) => match sql_state(&error) {
-                // the server, the database, or the role has no free connection, or someone waits to
-                // change the source
-                Some(&SqlState::TOO_MANY_CONNECTIONS | &SqlState::LOCK_NOT_AVAILABLE) => Ok(None),
-                _ => Err(error),
-            },
+            Err(error) if can_continue_without(&error) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -158,6 +154,27 @@ impl SourceSnapshot {
     }
 }
 
+/// Returns whether a read can continue without the extra connection that failed with `error`.
+fn can_continue_without(error: &anyhow::Error) -> bool {
+    let Some(error) = error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::as_db_error)
+    else {
+        return false;
+    };
+    match error.code() {
+        // the server, the database, or the role has no free connection, or someone waits to change the
+        // source
+        &SqlState::TOO_MANY_CONNECTIONS | &SqlState::LOCK_NOT_AVAILABLE => true,
+        // PgBouncer stopped waiting for a server connection for it. PgBouncer gives these reasons only
+        // to a client that waits, and this code to all its own errors.
+        &SqlState::PROTOCOL_VIOLATION => {
+            matches!(error.message(), "query_wait_timeout" | "query_timeout")
+        }
+        _ => false,
+    }
+}
+
 /// Changes the settings of a session for these tasks.
 pub(crate) async fn prepare_to_read(session: &Session, tasks: &Tasks) -> Result<()> {
     if matches!(tasks, Tasks::PageRanges { .. }) {
@@ -166,4 +183,57 @@ pub(crate) async fn prepare_to_read(session: &Session, tasks: &Tasks) -> Result<
         session.run(session.client.batch_execute(setting)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env::VarError;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::*;
+    use crate::test_postgres::uncounted;
+
+    async fn read_message_body(stream: &mut TcpStream) {
+        let length = stream.read_u32().await.unwrap();
+        let mut body = vec![0; length as usize - 4];
+        stream.read_exact(&mut body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pooler_that_stops_waiting_for_a_server_leaves_the_read_without_the_connection() {
+        const AUTHENTICATED_AND_READY: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
+        // what `send_pooler_error` in PgBouncer 1.26.1 sends once `query_wait_timeout` has passed
+        const FIELDS: &[u8] = b"SFATAL\0C08P01\0Mquery_wait_timeout\0\0";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pooler = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_message_body(&mut stream).await;
+            stream.write_all(AUTHENTICATED_AND_READY).await.unwrap();
+            // the first statement, which waits for a server connection
+            assert_eq!(stream.read_u8().await.unwrap(), b'Q');
+            read_message_body(&mut stream).await;
+            let length = u32::try_from(FIELDS.len() + 4).unwrap();
+            let mut error = vec![b'E'];
+            error.extend(length.to_be_bytes());
+            error.extend(FIELDS);
+            stream.write_all(&error).await.unwrap();
+        });
+
+        let url = format!("postgres://reader@127.0.0.1:{port}/sales");
+        let reference =
+            PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+                .unwrap();
+        let error = Session::open(&reference, None, false, uncounted())
+            .await
+            .err()
+            .unwrap();
+        assert!(can_continue_without(&error), "{error:#}");
+        pooler.await.unwrap();
+    }
 }

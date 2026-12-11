@@ -367,7 +367,7 @@ PgBouncer 1.26.1 works in session and transaction pooling modes, with `max_prepa
 Each connection holds one of the server connections of PgBouncer at least until its transaction ends, which can be the end of the command. If PgBouncer has no free server connection:
 
 - The connection that every read gets waits for one, for at most PgBouncer's `query_wait_timeout`, and then the command fails. For example, a self-join through a pool of one server connection fails, because its first read keeps that connection.
-- The other connections of a table wait until no range is left. The read then continues without them.
+- The other connections of a table wait until no range is left, or for at most PgBouncer's `query_wait_timeout`. The read then continues without them.
 
 PgBouncer rejects a setting such as `statement_timeout` in `options`. Set it for the role or the database instead, with `ALTER ROLE` or `ALTER DATABASE`.
 
