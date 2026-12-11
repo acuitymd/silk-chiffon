@@ -144,9 +144,16 @@ impl Interrupt {
         Box::pin(RecordBatchStreamAdapter::new(schema, batches))
     }
 
-    /// Reports a signal the handler recorded, even if the stream ended or the listener never ran.
-    pub(crate) fn after_writing(&self) -> anyhow::Result<()> {
-        Signals::arrived(&self.arrived).map_or(Ok(()), |interrupted| Err(interrupted.into()))
+    /// Keeps the signal alongside a write or reporting error so the CLI can raise it after cleanup.
+    pub(crate) fn finish(&self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        let Some(interrupted) = Signals::arrived(&self.arrived) else {
+            return result;
+        };
+        match result {
+            Ok(()) => Err(interrupted.into()),
+            Err(error) if error.chain().any(|cause| cause.is::<Interrupted>()) => Err(error),
+            Err(error) => Err(error.context(interrupted)),
+        }
     }
 
     fn signal(&self) -> Interrupted {
@@ -309,7 +316,7 @@ mod other {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::Interrupt;
+    use super::{Interrupt, Interrupted};
 
     #[tokio::test]
     async fn only_the_current_transform_records_a_signal_before_its_listener_runs() {
@@ -320,7 +327,15 @@ mod tests {
         // raise runs the signal handler before it returns
         // SAFETY: the handler that `listen` installed takes the signal
         unsafe { libc::raise(libc::SIGINT) };
-        assert!(previous.after_writing().is_ok());
-        assert!(interrupt.after_writing().is_err());
+        assert!(previous.finish(Ok(())).is_ok());
+        assert!(interrupt.finish(Ok(())).is_err());
+
+        let report_error = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let error = interrupt.finish(Err(report_error.into())).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Interrupted>().unwrap().number,
+            libc::SIGINT
+        );
+        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
     }
 }

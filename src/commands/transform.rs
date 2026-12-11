@@ -52,8 +52,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
     };
     // A signal can reach the handler after the last poll of the transform.
     drop(listener);
-    result?;
-    interrupt.after_writing()
+    interrupt.finish(result)
 }
 
 async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> {

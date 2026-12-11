@@ -1,4 +1,10 @@
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use anyhow::Result;
 use mimalloc::MiMalloc;
@@ -11,13 +17,22 @@ fn main() -> ExitCode {
     let Err(error) = run() else {
         return ExitCode::SUCCESS;
     };
-    eprintln!("Error: {error:?}");
-    if let Some(&interrupted) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<Interrupted>())
-    {
+    let interrupted = error.downcast_ref::<Interrupted>().or_else(|| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Interrupted>())
+    });
+    if let Some(&interrupted) = interrupted {
+        // Give stderr a chance to drain without letting it prevent exit by signal.
+        let (reported, done) = mpsc::channel();
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = writeln!(io::stderr().lock(), "Error: {error:?}");
+            let _ = reported.send(());
+        });
+        let _ = done.recv_timeout(Duration::from_millis(250));
         interrupted.raise();
     }
+    eprintln!("Error: {error:?}");
     ExitCode::FAILURE
 }
 

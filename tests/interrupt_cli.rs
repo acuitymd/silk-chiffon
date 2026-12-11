@@ -3,7 +3,11 @@
 
 use std::{
     fs,
-    os::unix::process::ExitStatusExt,
+    io::{ErrorKind, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{net::UnixStream, process::ExitStatusExt},
+    },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread::sleep,
@@ -15,19 +19,13 @@ use rustix::process::{Pid, Signal, kill_process};
 use silk_chiffon_test_support::{TestBatch, TestFile};
 use tempfile::TempDir;
 
-#[cfg(target_os = "linux")]
-use std::{
-    io::{ErrorKind, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-};
-
 /// More rows than a transform writes before a test signals it, and few enough to bound the disk it
 /// uses if the signal does not stop it, to about 1.6 GB.
 const QUERY: &str = "SELECT value FROM generate_series(1, 200000000)";
 
 /// Starts a transform that writes `QUERY` to `output`, with SIGINT ignored if `ignore_sigint`, as a
 /// shell script ignores it for a command that it runs in the background.
-fn start(input: &Path, output: &Path, ignore_sigint: bool) -> Child {
+fn start(input: &Path, output: &Path, ignore_sigint: bool, stderr: Stdio) -> Child {
     let binary = cargo::cargo_bin!("silk-chiffon");
     let mut command = Command::new("sh");
     let trap = if ignore_sigint { "trap '' INT; " } else { "" };
@@ -39,7 +37,7 @@ fn start(input: &Path, output: &Path, ignore_sigint: bool) -> Child {
         .arg(input)
         .args(["--query", QUERY, "--to"])
         .arg(output)
-        .stderr(Stdio::piped());
+        .stderr(stderr);
     command.spawn().unwrap()
 }
 
@@ -113,7 +111,12 @@ fn a_signal_removes_the_unfinished_output() {
     let input = input(&inputs);
     for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
         let outputs = TempDir::new().unwrap();
-        let mut child = start(&input, &outputs.path().join("output.arrow"), false);
+        let mut child = start(
+            &input,
+            &outputs.path().join("output.arrow"),
+            false,
+            Stdio::piped(),
+        );
         wait_for_staging_file(outputs.path(), &mut child);
 
         send(&child, signal);
@@ -135,7 +138,12 @@ fn an_ignored_sigint_stays_ignored() {
     let inputs = TempDir::new().unwrap();
     let input = input(&inputs);
     let outputs = TempDir::new().unwrap();
-    let mut child = start(&input, &outputs.path().join("output.arrow"), true);
+    let mut child = start(
+        &input,
+        &outputs.path().join("output.arrow"),
+        true,
+        Stdio::piped(),
+    );
     wait_for_staging_file(outputs.path(), &mut child);
 
     send(&child, Signal::INT);
@@ -151,7 +159,6 @@ fn an_ignored_sigint_stays_ignored() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-#[cfg(target_os = "linux")]
 fn full_socket() -> (UnixStream, Stdio) {
     let (reader, mut writer) = UnixStream::pair().unwrap();
     writer.set_nonblocking(true).unwrap();
@@ -165,6 +172,23 @@ fn full_socket() -> (UnixStream, Stdio) {
     }
     writer.set_nonblocking(false).unwrap();
     (reader, Stdio::from(OwnedFd::from(writer)))
+}
+
+#[test]
+fn cleanup_and_signal_exit_survive_blocked_stderr() {
+    let inputs = TempDir::new().unwrap();
+    let input = input(&inputs);
+    let outputs = TempDir::new().unwrap();
+    let output = outputs.path().join("output.arrow");
+    let (_reader, stderr) = full_socket();
+    let mut child = start(&input, &output, false, stderr);
+    wait_for_staging_file(outputs.path(), &mut child);
+
+    send(&child, Signal::INT);
+    let (status, _) = finish(child);
+
+    assert_eq!(status.signal(), Some(Signal::INT.as_raw()));
+    assert!(fs::read_dir(outputs.path()).unwrap().next().is_none());
 }
 
 // Linux exposes pending signals so we can send two SIGINTs without the kernel merging them.

@@ -216,7 +216,7 @@ With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% 
 
 On Unix, SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. If a writer receives the interruption while reading batches, it aborts the unfinished upload. For a local output, this removes the staging file, such as `<file>#1`. A writer already finalizing an output can still complete it. Completed files stay, and `--list-outputs` names them.
 
-After cleanup, the command ends with the same signal. A shell reports status 130 for SIGINT or 143 for SIGTERM. Ctrl-C also stops a foreground Bash script waiting for the transform when both receive SIGINT and the script uses Bash's default handling.
+After cleanup, the command ends with the same signal. A shell reports status 130 for SIGINT or 143 for SIGTERM. Ctrl-C also stops a foreground Bash script waiting for the transform when both receive SIGINT and the script uses Bash's default handling. If stderr is blocked, the command still exits by signal and may omit the error message.
 
 If the kernel delivers a second signal while the transform is handling the first, the process ends with the second signal and leaves whatever cleanup has yet to remove. A signal that the process already ignores stays ignored. This includes SIGINT for a command that a shell script starts in the background with job control disabled. Only `transform` installs these handlers.
 
