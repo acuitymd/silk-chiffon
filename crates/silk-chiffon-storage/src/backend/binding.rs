@@ -48,10 +48,14 @@ use clap::{ArgMatches, Command};
 use object_store::{ObjectStore, RetryConfig};
 use url::Url;
 
+#[cfg(feature = "gcs")]
+use super::GcsStreamingTargetFn;
 use super::{
     BareLocationMapper, BarePatternMapper, CliArgumentKey, LocationValidator, ObjectStoreCreatorFn,
     PrepareOutputTargetFn, StorageAccess, StorageDirection,
 };
+#[cfg(feature = "gcs")]
+use crate::{GcsWriteCondition, gcs::StreamingUpload};
 use crate::{Location, LocationPattern, OutputPreparation, OutputTarget};
 
 /// Definition-time behavior shared by storage backends with different settings types.
@@ -93,6 +97,13 @@ pub(crate) trait BackendBinding: Send + Sync {
         retry: Option<&RetryConfig>,
     ) -> anyhow::Result<std::sync::Arc<dyn ObjectStore>>;
 
+    #[cfg(feature = "gcs")]
+    fn gcs_streaming_target(
+        &self,
+        target: &OutputTarget,
+        condition: GcsWriteCondition,
+    ) -> anyhow::Result<StreamingUpload>;
+
     fn prepare_output_target<'a>(
         &'a self,
         target: &'a OutputTarget,
@@ -110,6 +121,8 @@ pub(super) struct TypedBackendDefinition<T> {
     pub(super) location_validator: LocationValidator<T>,
     pub(super) object_store_creator: ObjectStoreCreatorFn<T>,
     pub(super) prepare_output_target: PrepareOutputTargetFn<T>,
+    #[cfg(feature = "gcs")]
+    pub(super) gcs_streaming_target: Option<GcsStreamingTargetFn<T>>,
     pub(super) uses_shared_retries: bool,
     pub(super) cli_argument_keys: Box<[CliArgumentKey]>,
     pub(super) augment_args: fn(Command) -> Command,
@@ -158,6 +171,8 @@ where
             location_validator: self.location_validator,
             object_store_creator: self.object_store_creator,
             prepare_output_target: self.prepare_output_target,
+            #[cfg(feature = "gcs")]
+            gcs_streaming_target: self.gcs_streaming_target,
             uses_shared_retries: self.uses_shared_retries,
         }))
     }
@@ -173,6 +188,8 @@ struct TypedBackendBinding<T> {
     location_validator: LocationValidator<T>,
     object_store_creator: ObjectStoreCreatorFn<T>,
     prepare_output_target: PrepareOutputTargetFn<T>,
+    #[cfg(feature = "gcs")]
+    gcs_streaming_target: Option<GcsStreamingTargetFn<T>>,
     uses_shared_retries: bool,
 }
 
@@ -212,6 +229,18 @@ where
         retry: Option<&RetryConfig>,
     ) -> anyhow::Result<std::sync::Arc<dyn ObjectStore>> {
         (self.object_store_creator)(store_url, &self.settings, retry)
+    }
+
+    #[cfg(feature = "gcs")]
+    fn gcs_streaming_target(
+        &self,
+        target: &OutputTarget,
+        condition: GcsWriteCondition,
+    ) -> anyhow::Result<StreamingUpload> {
+        let prepare = self.gcs_streaming_target.ok_or_else(|| {
+            anyhow::anyhow!("GCS streaming requires the built-in gs:// storage backend")
+        })?;
+        prepare(target, condition, &self.settings)
     }
 
     fn prepare_output_target<'a>(

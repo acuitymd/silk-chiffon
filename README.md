@@ -187,6 +187,26 @@ Object uploads use a 10 MiB adaptive single-put threshold and multipart part siz
 
 Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of them, so Cloud Storage rejects a request whose bytes don't match it.
 
+### Stream directly to Google Cloud Storage
+
+`--gcs-stream-upload` uses one gRPC write stream per object. It sends encoded bytes as they become available and finishes the object after encoding succeeds. The default is to create only. Pass `--overwrite` to allow unconditional replacement.
+
+`--gcs-if-generation-match N` selects the streaming writer for a single `--to gs://...` destination and replaces the object only if its live generation is `N`. Use `0` to create only. A generation mismatch fails the write. A failed streaming upload must be restarted from the beginning.
+
+```bash
+silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \
+  --gcs-if-generation-match 1700000000000123 --list-gcs-uploads --output-format json
+```
+
+`--list-gcs-uploads` lists completed GCS outputs and adds `gcs_generation` and `gcs_etag` for each single-object output when the upload response includes those values. The generation is a decimal string. The streaming write requires GCS to return it. Multipart completion may omit it. Use `--list-outputs-file` to write the report to a file.
+
+The gRPC stream uses the same Application Default Credentials discovery as the HTTP client. Use `--gcs-grpc-endpoint` to target a different gRPC endpoint, such as an emulator together with `--gcs-anonymous`.
+
+In an upload-only benchmark, a `c3d-standard-30` VM in `us-east1` sent synthetic bytes to a US multi-region GCS bucket. The release build had LTO disabled. Each median comes from five timed uploads per writer and size, alternating writer order after a 32 MiB warm-up for each. The test excludes file encoding and optional output digests.
+
+- **128 MiB.** HTTP multipart took 1.05 s. Conditional gRPC streaming took 0.96 s.
+- **512 MiB.** HTTP multipart took 2.46 s. Conditional gRPC streaming took 3.03 s, about 23% longer at the median. The streaming runs ranged from 1.64 s to 3.13 s.
+
 ### List the files and schema written
 
 `--list-outputs` lists completed files with their location, row count, size in bytes (`bytes_written` in JSON), and partition values. `--list-schema` lists the schema shared by the written files, including an empty split. Use either flag on its own or combine them. Choose the report format with `--output-format json` or `--output-format text`. By default, Silk Chiffon prints text to a terminal and uses JSON for redirected output or a listing file.

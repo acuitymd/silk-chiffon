@@ -601,7 +601,8 @@ impl fmt::Display for SortSpec {
 }
 
 #[derive(Args, Clone, Debug)]
-#[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema"]).multiple(true)))]
+#[command(group(ArgGroup::new("listing").args(["list_outputs", "list_schema", "list_gcs_uploads"]).multiple(true)))]
+#[command(group(ArgGroup::new("output_listing").args(["list_outputs", "list_gcs_uploads"]).multiple(true)))]
 struct TransformArgs {
     /// Exact input reference. May be specified multiple times.
     #[arg(
@@ -909,6 +910,10 @@ struct TransformArgs {
     #[arg(long, short = 'l', num_args = 0..=1, value_enum, help_heading = "Output Behavior")]
     pub list_outputs: Option<Option<PresentationMode>>,
 
+    /// List completed GCS outputs with their generation and ETag when GCS returned them.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub list_gcs_uploads: bool,
+
     /// List the schema shared by the output files.
     #[arg(long, help_heading = "Output Behavior")]
     pub list_schema: bool,
@@ -927,7 +932,7 @@ struct TransformArgs {
         long,
         value_enum,
         value_delimiter = ',',
-        requires = "list_outputs",
+        requires = "output_listing",
         help_heading = "Output Behavior"
     )]
     pub output_hash: Vec<silk_chiffon_storage::HashAlgorithm>,
@@ -935,6 +940,21 @@ struct TransformArgs {
     /// Create file-output directories as needed.
     #[arg(long, default_value_t = true, help_heading = "Output Behavior")]
     pub create_dirs: bool,
+
+    /// Upload GCS outputs in one stream per object. Without --overwrite, create only.
+    #[arg(long, help_heading = "Output Behavior")]
+    pub gcs_stream_upload: bool,
+
+    /// Stream to a single GCS target, replacing only the given generation (0 means create only).
+    #[arg(
+        long,
+        value_name = "GENERATION",
+        value_parser = clap::value_parser!(i64).range(0..),
+        requires = "to",
+        conflicts_with_all = ["overwrite", "to_many"],
+        help_heading = "Output Behavior"
+    )]
+    pub gcs_if_generation_match: Option<i64>,
 
     /// Overwrite existing file outputs.
     #[arg(long, help_heading = "Output Behavior")]
@@ -970,11 +990,14 @@ pub struct TransformCommand {
     partition_strategy: PartitionStrategy,
     max_open_partitions: Option<usize>,
     list_outputs: Option<Option<PresentationMode>>,
+    list_gcs_uploads: bool,
     list_schema: bool,
     list_outputs_file: Option<Utf8PathBuf>,
     output_hash: silk_chiffon_storage::HashAlgorithms,
     create_dirs: bool,
     overwrite: bool,
+    gcs_stream_upload: bool,
+    gcs_if_generation_match: Option<i64>,
     formats: silk_chiffon_core::TransformBindings,
     storage: silk_chiffon_storage::StorageSession,
     service_inputs: Box<[silk_chiffon_core::ServiceInputBinding]>,
@@ -1027,11 +1050,14 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_gcs_uploads,
             list_schema,
             list_outputs_file,
             output_hash,
             create_dirs,
             overwrite,
+            gcs_stream_upload,
+            gcs_if_generation_match,
         } = args;
 
         let inputs = InputOperands {
@@ -1067,11 +1093,14 @@ impl TransformCommand {
             partition_strategy,
             max_open_partitions,
             list_outputs,
+            list_gcs_uploads,
             list_schema,
             list_outputs_file,
             output_hash: output_hash.into_iter().collect(),
             create_dirs,
             overwrite,
+            gcs_stream_upload,
+            gcs_if_generation_match,
             formats,
             storage,
             service_inputs,
@@ -1518,6 +1547,45 @@ mod tests {
 
     mod cli_validation_tests {
         use super::*;
+
+        #[test]
+        fn generation_match_rejects_partitioned_output() {
+            let err = Cli::try_parse_from([
+                "silk-chiffon",
+                "transform",
+                "--from",
+                "input.parquet",
+                "--to-many",
+                "gs://test-bucket/out-{{ name }}.parquet",
+                "--by",
+                "name",
+                "--gcs-if-generation-match",
+                "42",
+            ])
+            .unwrap_err();
+
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            let message = err.to_string();
+            assert!(message.contains("--gcs-if-generation-match") && message.contains("--to-many"));
+        }
+
+        #[test]
+        fn gcs_upload_listing_can_include_digests() {
+            assert!(
+                Cli::try_parse_from([
+                    "silk-chiffon",
+                    "transform",
+                    "--from",
+                    "input.parquet",
+                    "--to",
+                    "gs://test-bucket/output.parquet",
+                    "--list-gcs-uploads",
+                    "--output-hash",
+                    "md5",
+                ])
+                .is_ok()
+            );
+        }
 
         #[test]
         fn test_preserve_input_order_conflicts_with_query() {

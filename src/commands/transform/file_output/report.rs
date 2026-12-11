@@ -8,6 +8,7 @@ use arrow::util::display::ArrayFormatter;
 use arrow_schema::{DataType, Schema};
 use serde::Serialize;
 use serde_json::Value;
+use silk_chiffon_storage::GcsUploadInfo;
 use tabled::{builder::Builder, settings::Style};
 
 use super::partition_runs::PartitionValues;
@@ -22,6 +23,8 @@ pub(in crate::commands::transform) struct CompletedFileOutput {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(in crate::commands::transform) hashes: BTreeMap<&'static str, String>,
     pub(in crate::commands::transform) partition_fields: Vec<PartitionFieldValue>,
+    #[serde(skip)]
+    pub(in crate::commands::transform) gcs: Option<GcsUploadInfo>,
 }
 
 /// One raw partition field value in `--by` order.
@@ -70,24 +73,52 @@ impl FileOutputReport {
         &self,
         include_outputs: bool,
         include_schema: bool,
+        include_gcs: bool,
     ) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct ListedOutput<'a> {
+            #[serde(flatten)]
+            output: &'a CompletedFileOutput,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            gcs_generation: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            gcs_etag: Option<&'a str>,
+        }
+
         #[derive(Serialize)]
         struct WithSchema<'a> {
             schema: Option<&'a ReportedSchema>,
-            outputs: &'a [CompletedFileOutput],
+            outputs: Vec<ListedOutput<'a>>,
         }
 
+        let outputs = || {
+            self.outputs
+                .iter()
+                .map(|output| {
+                    let gcs = if include_gcs {
+                        output.gcs.as_ref()
+                    } else {
+                        None
+                    };
+                    ListedOutput {
+                        output,
+                        gcs_generation: gcs.and_then(|info| info.generation.as_deref()),
+                        gcs_etag: gcs.and_then(|info| info.etag.as_deref()),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
         if include_schema {
             if include_outputs {
                 serde_json::to_string_pretty(&WithSchema {
                     schema: self.schema.as_ref(),
-                    outputs: &self.outputs,
+                    outputs: outputs(),
                 })
             } else {
                 serde_json::to_string_pretty(&self.schema)
             }
         } else {
-            serde_json::to_string_pretty(&self.outputs)
+            serde_json::to_string_pretty(&outputs())
         }
     }
 
@@ -369,7 +400,8 @@ mod tests {
         let mut report = FileOutputReport::new(Vec::new());
         report.schema = Some(ReportedSchema::from_arrow(&schema).unwrap());
 
-        let json: Value = serde_json::from_str(&report.to_json(true, true).unwrap()).unwrap();
+        let json: Value =
+            serde_json::from_str(&report.to_json(true, true, false).unwrap()).unwrap();
         assert_eq!(
             json["schema"],
             serde_json::json!({"fields": [{
@@ -381,6 +413,29 @@ mod tests {
         let text = report.schema_text();
         assert!(text.contains(r#""name":"item""#) && text.contains(r#""nullable":true"#));
         assert!(!text.contains("metadata"));
+    }
+
+    #[test]
+    fn gcs_upload_metadata_is_opt_in_and_preserves_large_generations() {
+        let report = FileOutputReport::new(vec![CompletedFileOutput {
+            durable_locations: vec!["gs://test/out.parquet".to_owned()],
+            rows_written: 1,
+            bytes_written: 42,
+            hashes: BTreeMap::new(),
+            partition_fields: Vec::new(),
+            gcs: Some(GcsUploadInfo {
+                generation: Some("9007199254740993".to_owned()),
+                etag: Some("uploaded".to_owned()),
+            }),
+        }]);
+
+        let plain: Value =
+            serde_json::from_str(&report.to_json(true, false, false).unwrap()).unwrap();
+        assert!(plain[0].get("gcs_generation").is_none());
+        assert!(plain[0].get("gcs_etag").is_none());
+        let gcs: Value = serde_json::from_str(&report.to_json(true, false, true).unwrap()).unwrap();
+        assert_eq!(gcs[0]["gcs_generation"], "9007199254740993");
+        assert_eq!(gcs[0]["gcs_etag"], "uploaded");
     }
 
     #[test]

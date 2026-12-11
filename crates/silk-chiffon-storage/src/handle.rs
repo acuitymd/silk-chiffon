@@ -194,6 +194,8 @@ impl fmt::Debug for OutputTarget {
 pub struct PreparedOutputTarget {
     handle: StorageHandle,
     hashes: HashAlgorithms,
+    #[cfg(feature = "gcs")]
+    pub(crate) gcs_streaming: Option<Box<crate::gcs::StreamingUpload>>,
 }
 
 impl PreparedOutputTarget {
@@ -201,7 +203,18 @@ impl PreparedOutputTarget {
         Self {
             handle: target.handle,
             hashes,
+            #[cfg(feature = "gcs")]
+            gcs_streaming: None,
         }
+    }
+
+    #[cfg(feature = "gcs")]
+    pub(crate) fn with_gcs_streaming(
+        mut self,
+        upload: Option<crate::gcs::StreamingUpload>,
+    ) -> Self {
+        self.gcs_streaming = upload.map(Box::new);
+        self
     }
 
     /// Returns the digests an upload to this target computes.

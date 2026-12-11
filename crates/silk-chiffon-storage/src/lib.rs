@@ -68,11 +68,11 @@ pub use backend::{
 };
 pub use error::StorageError;
 pub use handle::{InputHandle, OutputTarget, PreparedOutputTarget};
-pub use hash::{HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
+pub use hash::{GcsUploadInfo, HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
 pub use input::InputObject;
 pub use location::{Location, LocationInput};
 pub use object_store::RetryConfig;
-pub use output::{ExistingOutput, OutputPreparation};
+pub use output::{ExistingOutput, GcsWriteCondition, OutputPreparation};
 pub use pattern::LocationPattern;
 pub use registry::{StorageRegistry, StorageRegistryBuilder, StorageRegistryError};
 pub use retry::RetryConfigurationError;
