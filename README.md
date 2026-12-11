@@ -214,9 +214,11 @@ With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% 
 
 ### Stop a transform
 
-SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. It removes the files it has not finished, such as the `<file>#1` file that a local output writes before it renames it, and aborts their multipart uploads to cloud storage. An output that already had all its rows when the signal arrived still completes. Then the transform ends itself with the same signal, so a shell reports status 130 for SIGINT or 143 for SIGTERM. After Ctrl-C, a shell script that ran it stops too, as it does for a command that the signal killed. The files that completed stay, and `--list-outputs` names them.
+On Unix, SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. If a writer receives the interruption while reading batches, it aborts the unfinished upload. For a local output, this removes the staging file, such as `<file>#1`. A writer already finalizing an output can still complete it. Completed files stay, and `--list-outputs` names them.
 
-A second signal ends the process at once, and leaves whatever has not been removed yet. A signal that was ignored when the transform started stays ignored, as SIGINT is for a command that a shell script runs in the background. `inspect` and `detect` stop at once on either signal.
+After cleanup, the command ends with the same signal. A shell reports status 130 for SIGINT or 143 for SIGTERM. Ctrl-C also stops a foreground Bash script waiting for the transform when both receive SIGINT and the script uses Bash's default handling.
+
+If the kernel delivers a second signal while the transform is handling the first, the process ends with the second signal and leaves whatever cleanup has yet to remove. A signal that the process already ignores stays ignored. This includes SIGINT for a command that a shell script starts in the background with job control disabled. Only `transform` installs these handlers.
 
 ### Reshape with SQL
 

@@ -45,11 +45,15 @@ const SORT_POOL_PERCENT: usize = 75;
 const POOL_PERCENT: usize = 25;
 
 pub(crate) async fn run(args: TransformCommand) -> Result<()> {
-    let (interrupt, _listener) = Interrupt::listen()?;
-    tokio::select! {
+    let (interrupt, listener) = Interrupt::listen()?;
+    let result = tokio::select! {
         result = transform(args, &interrupt) => result,
         interrupted = interrupt.before_writing() => Err(interrupted.into()),
-    }
+    };
+    // A signal can reach the handler after the last poll of the transform.
+    drop(listener);
+    result?;
+    interrupt.after_writing()
 }
 
 async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> {
@@ -343,7 +347,7 @@ async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> 
                 if let Some(analysis) = analysis {
                     analysis.print();
                 }
-                return interrupt.after_writing();
+                return Ok(());
             }
             Some(crate::registration::OutputSchemeOwner::FileOutput) => {}
             None => anyhow::bail!("unsupported output scheme {scheme:?}"),
@@ -446,7 +450,7 @@ async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> 
         analysis.print();
     }
 
-    interrupt.after_writing()
+    Ok(())
 }
 
 /// The columns a sort names. A name that is a column exactly is taken as it

@@ -15,6 +15,12 @@ use rustix::process::{Pid, Signal, kill_process};
 use silk_chiffon_test_support::{TestBatch, TestFile};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+use std::{
+    io::{ErrorKind, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+};
+
 /// More rows than a transform writes before a test signals it, and few enough to bound the disk it
 /// uses if the signal does not stop it, to about 1.6 GB.
 const QUERY: &str = "SELECT value FROM generate_series(1, 200000000)";
@@ -40,15 +46,20 @@ fn start(input: &Path, output: &Path, ignore_sigint: bool) -> Child {
 /// Waits until the output has a staging file, which is there from the first part written until the
 /// output completes or is aborted.
 fn wait_for_staging_file(directory: &Path, child: &mut Child) {
+    wait_for_output(child, || {
+        fs::read_dir(directory)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains('#'))
+    });
+}
+
+fn wait_for_output(child: &mut Child, ready: impl Fn() -> bool) {
     let started = Instant::now();
-    while !fs::read_dir(directory)
-        .unwrap()
-        .any(|entry| entry.unwrap().file_name().to_string_lossy().contains('#'))
-    {
+    while !ready() {
         assert!(child.try_wait().unwrap().is_none(), "the transform ended");
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "no staging file"
+            "the expected output did not appear"
         );
         sleep(Duration::from_millis(10));
     }
@@ -64,10 +75,16 @@ fn send(child: &Child, signal: Signal) {
 fn wait_until_delivered(child: &Child, signal: Signal) {
     let bit = 1 << (signal.as_raw() - 1);
     let status = format!("/proc/{}/status", child.id());
+    let started = Instant::now();
     while fs::read_to_string(&status).unwrap().lines().any(|line| {
         line.strip_prefix("ShdPnd:")
             .is_some_and(|mask| u64::from_str_radix(mask.trim(), 16).unwrap() & bit != 0)
-    }) {}
+    }) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the first signal is still pending"
+        );
+    }
 }
 
 /// Waits for the transform to end, and returns its status and what it printed to stderr.
@@ -134,24 +151,49 @@ fn an_ignored_sigint_stays_ignored() {
     assert!(left.is_empty(), "{left:?}");
 }
 
-/// Only on Linux: macOS merges two signals sent back to back too, but does not show another
-/// process's pending signals, so a test there cannot wait until the first is delivered.
+#[cfg(target_os = "linux")]
+fn full_socket() -> (UnixStream, Stdio) {
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    for bytes in [&[0; 4096][..], &[0][..]] {
+        let err = loop {
+            if let Err(err) = writer.write_all(bytes) {
+                break err;
+            }
+        };
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    }
+    writer.set_nonblocking(false).unwrap();
+    (reader, Stdio::from(OwnedFd::from(writer)))
+}
+
+// Linux exposes pending signals so we can send two SIGINTs without the kernel merging them.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_second_signal_ends_the_transform_at_once() {
+fn a_second_signal_ends_the_transform_with_blocked_output() {
     let inputs = TempDir::new().unwrap();
     let input = input(&inputs);
     let outputs = TempDir::new().unwrap();
-    let mut child = start(&input, &outputs.path().join("output.arrow"), false);
-    wait_for_staging_file(outputs.path(), &mut child);
+    let output = outputs.path().join("output.arrow");
+    let (_stdout_reader, stdout) = full_socket();
+    let (_stderr_reader, stderr) = full_socket();
+    let mut child = Command::new(cargo::cargo_bin!("silk-chiffon"))
+        .args(["transform", "--list-outputs", "--from"])
+        .arg(input)
+        .arg("--to")
+        .arg(&output)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    // The completed file is visible before the transform tries to print its report to stdout.
+    wait_for_output(&mut child, || output.exists());
 
     // the second follows as soon as the first is delivered, when tokio may not have passed the
     // first to the transform yet
     send(&child, Signal::INT);
     wait_until_delivered(&child, Signal::INT);
     send(&child, Signal::INT);
-    let (status, stderr) = finish(child);
-
-    assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{stderr}");
-    assert!(stderr.contains("interrupted again by SIGINT"), "{stderr}");
+    let (status, _) = finish(child);
+    assert_eq!(status.signal(), Some(Signal::INT.as_raw()));
 }
