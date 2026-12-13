@@ -38,7 +38,7 @@ silk-chiffon inspect parquet data.parquet
 
 ## Cloud inputs and storage
 
-Default builds include local paths, Google Cloud Storage, Amazon S3, and BigQuery Storage Read. Source builds can use `--no-default-features` with only the provider features they need: `local-bare-paths`, `gcs`, `s3`, and `bigquery` are independently composable.
+Default builds include local paths, Google Cloud Storage, Amazon S3, BigQuery Storage Read, and Postgres. Source builds can use `--no-default-features` with only the provider features they need: `local-bare-paths`, `gcs`, `s3`, `bigquery`, and `postgres` are independently composable.
 
 ```bash
 cargo install --git https://github.com/acuitymd/silk-chiffon
@@ -59,7 +59,7 @@ silk-chiffon detect gs://source-bucket/mystery.bin
 silk-chiffon inspect parquet s3://result-bucket/combined.parquet
 ```
 
-Credentials come from the cloud provider's standard discovery chain. GCS uses Application Default Credentials and its supported environment settings. S3 uses its supported AWS environment, web-identity, container, and instance sources. Silk Chiffon does not accept access keys, tokens, service-account JSON, or private keys as command arguments.
+Credentials come from the cloud provider's standard discovery chain. GCS uses Application Default Credentials and its supported environment settings. S3 uses its supported AWS environment, web-identity, container, and instance sources. Postgres passwords come from `PGPASSWORD` or a password file. Silk Chiffon does not accept passwords, access keys, tokens, service-account JSON, or private keys as command arguments.
 
 GCS adds `--gcs-endpoint`, `--gcs-anonymous`, and `--gcs-request-timeout`. S3 adds `--s3-region`, `--s3-endpoint`, `--s3-addressing-style`, `--s3-anonymous`, and `--s3-request-timeout`. Both providers use the shared `--storage-*` retry settings and `--object-store-*` upload settings in the [command reference](docs/CLI.md). Anonymous mode disables credential discovery and signing. It does not grant write permission.
 
@@ -98,6 +98,313 @@ ReadRows reconnects only to the same stream at the last batch offset accepted af
 `--bqs-endpoint` is intended for controlled testing and drives both the REST server-clock probe and the Storage Read gRPC client. Plaintext overrides must be loopback addresses. Production defaults use Google's distinct REST and gRPC endpoints; `--bqs-universe-domain` derives both defaults for another Google Cloud universe and conflicts with an explicit endpoint.
 
 The normal test suite is offline and credential-free. Maintainers can run the ignored read-only live proof with `just test-bigquery-live` only after setting `SILK_CHIFFON_BQS_LIVE_ACKNOWLEDGE_COST=1`, `SILK_CHIFFON_BQS_LIVE_SESSION_PROJECT`, `SILK_CHIFFON_BQS_LIVE_TABLE_PROJECT`, `SILK_CHIFFON_BQS_LIVE_DATASET`, `SILK_CHIFFON_BQS_LIVE_TABLE`, `SILK_CHIFFON_BQS_LIVE_EXPECTED_LOCATION`, and a positive `SILK_CHIFFON_BQS_LIVE_MAX_ESTIMATED_BYTES`; `SILK_CHIFFON_BQS_LIVE_QUOTA_PROJECT` is optional. The fixture must be a pre-existing immutable, non-sensitive, small table. The test creates no dataset, table, job, or cloud object, requests one stream with one projected field and an exact non-null filter, applies a local `LIMIT 100`, refuses an absent, nonpositive, or excessive scanned-byte estimate before ReadRows, writes Arrow and Parquet only in a local temporary directory, and enforces a 120-second bound. The estimate, filter, and local limit are safety guards, not billing guarantees.
+
+### Postgres
+
+Read a table, or the result of a query that Postgres runs:
+
+```bash
+# a table
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales/public/orders \
+  --to orders.parquet
+
+# the result of a query
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales \
+  --postgres-query "SELECT status, sum(total)::numeric(18,2) AS total FROM orders GROUP BY status" \
+  --to totals.parquet
+```
+
+The URL of a table ends in `/database/schema/table`. The table can also be a view, a materialized view, a partitioned table, or a foreign table. With `--postgres-query`, the URL ends in `/database`.
+
+The password comes from `PGPASSWORD` or `~/.pgpass`. The connection uses TLS and checks the server's certificate, except on `localhost` and other loopback addresses. [Connection settings](#connection-settings) has the rest, including what to do for a server with a private certificate authority.
+
+The tests run on Postgres 14 and 19, and also read from a standby of each. Reads through PgBouncer were tested by hand, as [Connection poolers](#connection-poolers) describes.
+
+#### Connection settings
+
+```text
+postgres://[user@]host[:port]/database/schema/table[?parameters]
+postgres://[user@]host[:port]/database[?parameters]                 with --postgres-query
+```
+
+Write names without SQL quotes. They are case-sensitive. Percent-encode special characters, as in `/sales/public/Order%20Items`. Quote the URL in the shell if it has parameters.
+
+Parameters and environment variables have the same names as in `psql`. A value in the URL overrides the variable:
+
+| Setting                       | URL               | Variable        | Default                                            |
+| ----------------------------- | ----------------- | --------------- | -------------------------------------------------- |
+| Host                          | host, or `host=`  | `PGHOST`        | none, and one is required                          |
+| Port                          | port              | `PGPORT`        | `5432`                                             |
+| User                          | user              | `PGUSER`        | none, and one is required                          |
+| Password                      | an error          | `PGPASSWORD`    | the password file                                  |
+| Password file                 |                   | `PGPASSFILE`    | `~/.pgpass`                                        |
+| TLS mode                      | `sslmode`         | `PGSSLMODE`     | `verify-full`, or `disable` for a loopback address |
+| Certificate authority         | `sslrootcert`     | `PGSSLROOTCERT` | the authorities that the system trusts             |
+| Server settings               | `options`         | `PGOPTIONS`     | none                                               |
+| Connection timeout in seconds | `connect_timeout` |                 | none                                               |
+
+For a Unix socket, percent-encode its directory and use it as the host: `postgres://reader@%2Fvar%2Frun%2Fpostgresql/sales/public/orders`.
+
+**Passwords.** Each line of a password file is `host:port:database:user:password`, where `*` matches any value. A file that others can access is ignored with a warning, so run `chmod 600` on it. A short-lived token can be the password. It has to be valid when a connection opens, which can be late in the command, for example when the second side of a join is read. With `--postgres-max-connections 1`, every connection opens before the first row is read, unless a recursive `--query` stops reading `data` early. Client certificates, Kerberos, and service files are not supported.
+
+**TLS.** `verify-full` checks that the certificate comes from a trusted authority and contains the host name from the URL. If the server has a private authority, pass that authority's certificate:
+
+```bash
+silk-chiffon transform \
+  --from 'postgres://reader@db.example.com/sales/public/orders?sslrootcert=/etc/ssl/sales-ca.pem' \
+  --to orders.parquet
+```
+
+If the certificate does not contain the host that you connect to, such as an IP address, use `verify-ca`. It checks the authority and not the name, and needs `sslrootcert`:
+
+```bash
+silk-chiffon transform \
+  --from 'postgres://reader@10.0.0.5/sales/public/orders?sslmode=verify-ca&sslrootcert=/etc/ssl/sales-ca.pem' \
+  --to orders.parquet
+```
+
+The other modes are `require` and `disable`. `require` encrypts the connection and does not check the certificate, but with `sslrootcert` it means `verify-ca`, as in `psql`. `prefer` and `allow` are errors, because they can fall back to an unencrypted connection.
+
+Loopback addresses use no TLS by default, unless `sslrootcert` names a file. Then they use `verify-ca`, which suits a tunnel on `localhost` to a server whose certificate names another host. `psql` also checks the certificate chain then, but it connects without TLS to a server that has none, which is an error for silk-chiffon. Set `sslmode` for anything else. Unix sockets never use TLS.
+
+silk-chiffon rejects some certificates that `psql` accepts:
+
+| Server certificate                                                     | `require` | `verify-ca` | `verify-full` |
+| ---------------------------------------------------------------------- | --------- | ----------- | ------------- |
+| self-signed with `openssl req -x509`, which also makes it an authority | works     | rejected    | rejected      |
+| with the host name in `CN` and not in `subjectAltName`                 | works     | works       | rejected      |
+| X.509 version 1, which `openssl x509 -req` creates in LibreSSL 3.3.6   | rejected  | rejected    | rejected      |
+
+#### Filter with `--query` or `--postgres-query`
+
+`--postgres-query` is one Postgres statement that returns rows. It can join and aggregate anything that the role can read. `--query` is DataFusion SQL that silk-chiffon runs afterward, on a table named `data` with the rows of every input. A command can use both. If it has several Postgres `--from` flags, `--postgres-query` runs against each one.
+
+Postgres returns only the columns that `--query` uses. If the URL names a table, Postgres also applies the filters that select the same rows in Postgres and in DataFusion:
+
+```bash
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales/public/orders \
+  --query "SELECT id, total FROM data WHERE status = 'active' AND placed_on >= DATE '2026-06-01'" \
+  --to recent.parquet
+```
+
+These are the filters that Postgres applies:
+
+| Filter                                                                       | Columns                                                                               |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, or `NOT IN`, with literals | `smallint`, `int`, `bigint`, `numeric`, `boolean`, `date`, `timestamp`, `timestamptz` |
+| `=`, `<>`, `IN`, or `NOT IN`, with literals                                  | `text` and `varchar`, in a UTF-8 database and without a nondeterministic collation    |
+| the column itself, as in `WHERE paid` or `WHERE NOT paid`                    | `boolean`                                                                             |
+| `IS NULL`, `IS NOT NULL`                                                     | every supported type                                                                  |
+
+It also applies `OR` and `NOT` if it can apply every part of them. The conditions that a `WHERE` joins with `AND` are separate filters, so Postgres can apply some of them and silk-chiffon the rest. silk-chiffon applies `LIKE`, functions, casts, and every comparison that is not in the table, such as those of a `uuid` or `double precision` column.
+
+To see where a filter ran, add `--explain-analyze`. The `PostgresReadExec` line has the number of filters that Postgres applied. A `FilterExec` above it has the conditions that silk-chiffon applied:
+
+```text
+PostgresReadExec: max_connections=4, tasks=8, filters=2, projection=[id, total], metrics=[]
+```
+
+**Views and queries.** Filters from `--query` never run in Postgres for a view or a `--postgres-query`, because they could make a working query fail. For example, a view can cast text to a number and have a `WHERE` that leaves out the rows where the cast would fail. With another filter on the number, Postgres can run the cast on those rows too. Filters never run in Postgres for a foreign table or a partitioned table with a foreign partition either, because the other server can compare values differently.
+
+To filter these in Postgres, write the condition in `--postgres-query`:
+
+```bash
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales \
+  --postgres-query "SELECT id, total FROM active_orders WHERE placed_on >= '2026-06-01'" \
+  --to recent.parquet
+```
+
+**Literals.** Some literals need a special form in `--query`:
+
+- **`uuid`:** use the 32 hex digits, as in `WHERE id = X'a0eebc999c0b4ef8bb6d6bb9bd380a11'`. A comparison with text is an error.
+- **`numeric`:** quote a number that has a fraction, as in `WHERE total = '1234567.89'`. Without quotes, DataFusion reads it as a floating-point number, which can be slightly different. Then `=` can miss rows, and `>` can include 1234567.89 itself. A quoted number is rounded to the scale of the column, so in a `numeric(12,2)` column, `total = '1.495'` matches 1.50. If a number has more digits after the point than the column, cast it to a type that holds them, as in `total = CAST('1.495' AS DECIMAL(13,3))`. Postgres does not apply that filter, but the result is correct. This applies to the decimal columns of every input, not only Postgres. Integers work without quotes. For some very wide columns, such as `numeric(45,38)`, Postgres applies the filter only if the integer is quoted too.
+- **Integers:** keep them from -9223372036854775808 to 18446744073709551615, the range of a signed or an unsigned 64-bit integer. DataFusion reads an integer outside this range as a floating-point number, and then compares the column as one too. So `WHERE id IN (9007199254740993, 18446744073709551616)` also matches 9007199254740992. This applies to every input.
+- **`timestamp` and `timestamptz`:** write `TIMESTAMP(6)` before a time that is earlier than 1677-09-22 or later than 2262-04-11, as in `WHERE valid_to < TIMESTAMP(6) '9999-12-31'`. Otherwise DataFusion reads it in nanoseconds, which cannot hold such a time, and the command fails. Write it before every time of the comparison, because `BETWEEN TIMESTAMP '2020-01-01' AND TIMESTAMP(6) '9999-12-31'` fails too. DataFusion cannot read a year after 9999, so give such a time in microseconds since 1970, as in `CAST(253402300800000000 AS TIMESTAMP(6))` for 10000-01-01. This applies to the timestamp columns of every input too.
+
+#### Grants and row-level security
+
+The role needs `USAGE` on the schema and `SELECT` on the table:
+
+```sql
+GRANT USAGE ON SCHEMA public TO reader;
+GRANT SELECT ON orders TO reader;
+```
+
+`SELECT` on some of the columns is enough if `--query` or `--postgres-query` uses no others, but the table is then read with one connection. `--exclude-columns` drops columns after they were read, so the role needs `SELECT` on those too.
+
+Every read runs in a read-only transaction. Postgres then rejects an `INSERT` in a function that the query calls, but not functions such as `pg_notify` and `pg_cancel_backend`. The role's grants decide what a query can do, so use a role that can only read.
+
+If a row-level security policy applies to the role, the command fails, because the policy could hide rows. `--postgres-enable-row-security` reads the rows that the policy allows.
+
+#### Types
+
+| Postgres                                 | Arrow                                                 |
+| ---------------------------------------- | ----------------------------------------------------- |
+| `smallint`, `int`, `bigint`              | `Int16`, `Int32`, `Int64`                             |
+| `real`, `double precision`               | `Float32`, `Float64`                                  |
+| `boolean`, `bytea`                       | `Boolean`, `Binary`                                   |
+| `numeric(p,s)`, up to 38 digits          | `Decimal128(p,s)`                                     |
+| `numeric(p,s)`, 39 to 76 digits          | `Decimal256(p,s)`                                     |
+| `numeric` without a declared precision   | `Decimal256(76,38)`                                   |
+| `text`, `varchar`, `char`, `name`, enums | `Utf8`                                                |
+| `json`, `jsonb`                          | `Utf8` with the `arrow.json` extension                |
+| `uuid`                                   | `FixedSizeBinary(16)` with the `arrow.uuid` extension |
+| `date`, `time`                           | `Date32`, `Time64(µs)`                                |
+| `timestamp`, `timestamptz`               | `Timestamp(µs)`, `Timestamp(µs, UTC)`                 |
+| `interval`                               | `Interval(MonthDayNano)`                              |
+| domains                                  | the Arrow type of the base type                       |
+| one-dimensional arrays                   | `List`                                                |
+
+A column of any other type, such as `inet` or `point`, is an error if the command uses it. The error comes before the first row is read. Cast the column in `--postgres-query`, as in `location::text`, or leave it out:
+
+```bash
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales/public/stores \
+  --query "SELECT * EXCLUDE (location) FROM data" \
+  --to stores.parquet
+```
+
+Without `--query`, a command uses all columns. `--exclude-columns` does not prevent the error, because it drops columns after they were read. A filter on the column, `count(location)`, and `DESCRIBE data` are errors too, but `count(*)` works. For `sum(location)`, the error is DataFusion's `SUM not supported for Null`. If a command has several inputs and the column is unsupported in one of them, `--query` cannot use that column of the others either.
+
+**Text encodings.** Postgres converts text from the database's encoding to UTF-8 as it sends it. A `SQL_ASCII` database stores text as bytes without an encoding, so silk-chiffon asks for the bytes as they are stored. A value that is not UTF-8 is then an error that names its column, such as `cannot decode column "note": incomplete utf-8 byte sequence from index 3`.
+
+**Decimals for DuckDB and Polars.** `sum` and `avg` of a `numeric` have no declared precision, so they become `Decimal256(76,38)`. DuckDB 2.0.1 reads a Parquet decimal with more than 38 digits as `DOUBLE`, and Polars 2.2.0 cannot read it. Cast the column to a smaller precision, as `sum(total)::numeric(18,2)` does in the example at the top of this section.
+
+If you need more than 38 digits in a file for DuckDB, add `--parquet-bloom-all-off`. DuckDB 2.0.1 otherwise misses rows when a query compares such a column with `=`.
+
+Polars 2.2.0 also cannot read the delta encoding that silk-chiffon uses by default for `uuid` columns and for decimals with 19 to 38 digits, unless the column has a dictionary. Add `--parquet-encoding plain` for those.
+
+Polars 2.2.0 panics when it reads any column of a file that has an `interval` column, unless `POLARS_IMPORT_INTERVAL_AS_STRUCT=1` is set. With it, Polars reads intervals from Arrow files, but not from Parquet files. It reads a `json` or `jsonb` column of a Parquet file as `Binary`, unless the file was written with `--parquet-arrow-metadata`.
+
+**Unusual precisions.** If the scale is negative or above the precision, the decimal is wide enough for every value, so `numeric(5,-2)` becomes `Decimal128(7,0)`. A `numeric` with more than 76 digits becomes `Decimal256(76,s)`, where `s` is at most 76, and a value that does not fit is an error. Postgres does not report the precision of a domain inside an array, so the items of such an array become `Decimal256(76,38)`.
+
+**Loading into BigQuery.** A Parquet file from silk-chiffon loads into BigQuery with these differences:
+
+- **Decimals:** BigQuery loads them as `NUMERIC` by default, and the load fails on a value that `NUMERIC` cannot hold, such as one with more than 9 digits after the point. Allow `BIGNUMERIC` too, as in `bq load --source_format=PARQUET --decimal_target_types=NUMERIC --decimal_target_types=BIGNUMERIC`.
+- **`json`, `jsonb`, `uuid`, and `interval`:** these become `BYTES`. To get strings, cast them in Postgres, as the next paragraph shows.
+- **`timestamp`:** this becomes `TIMESTAMP` in UTC, unless the load's schema says `DATETIME`.
+- **Errors:** a load with `--parquet_enable_list_inference` rejects arrays with a null item, and BigQuery rejects dates before the year 1.
+
+In a test that allowed `BIGNUMERIC`, every other value loaded unchanged, for columns of every Arrow type in the table above, with writer v1 and v2, `--parquet-arrow-metadata`, `--parquet-encoding plain`, and `--parquet-dictionary-all-off`.
+
+**Text instead of `uuid`, `json`, `jsonb`, or `interval`.** Cast the columns in Postgres:
+
+```bash
+silk-chiffon transform \
+  --from postgres://reader@db.example.com/sales \
+  --postgres-query "SELECT id::text, payload::text, document::text, wait::text FROM events" \
+  --to events.parquet
+```
+
+**Intervals.** Only Arrow files keep the full value. Vortex cannot store intervals, so cast them first. Parquet truncates them to milliseconds and rejects negative ones. [Tune the Parquet output](#tune-the-parquet-output) has the details.
+
+**Values that are errors.** Arrow has no equivalent for these values, so reading one is an error that names the column:
+
+- `NaN` and infinity in a `numeric`, and a number that does not fit in the decimal type
+- infinite dates, timestamps, and intervals
+- timestamps after January 10 of the year 294247
+- the time `24:00:00`
+- intervals with a time part of more than about 292 years
+- arrays with more than one dimension
+
+Replace the value in `--postgres-query`, as in `nullif(price, 'NaN') AS price`, or exclude its row. A `--query` filter also excludes the row if Postgres applies it.
+
+#### Connections and row order
+
+A table or materialized view is split into ranges of 1,000 pages, usually about 8 MB each. Several connections read the ranges at the same time. One table uses at most the smallest of these numbers:
+
+- `--postgres-max-connections`, which is 4 by default
+- `--target-partitions`
+- the number of ranges
+
+These are not split, and one connection reads them:
+
+- views, partitioned tables, foreign tables, and a `--postgres-query`
+- a table that has inheritance children, or had them before
+- a table for which the role has `SELECT` on only some of the columns
+- a table with a `--query` filter for which Postgres uses an index
+- every table on a server older than Postgres 14
+
+`--postgres-max-connections` is a limit for the whole command, with all of its tables and servers. Every `--from` gets one connection, even if that exceeds the limit. If `--query` reads `data` more than once, for example to join it with itself, every `--from` gets one for each time. A command with ten tables therefore uses ten connections, and with the default limit it usually reads each table with one. If a recursive `--query` stops reading `data` early in one round, for example because of a `LIMIT`, the next round opens a new connection, even if that exceeds the limit.
+
+The other connections open when the command starts to read a table and the limit has room for them. They close when no range is left, so the second side of a join can use those of the first. A table does not get more of them later, when the command has finished reading the others. If the server refuses one of them because it has too many connections, or if another session is waiting to change the table, the command continues without it.
+
+Rows arrive in no particular order. Use `--sort-by` to define one, or `--preserve-input-order` to read with one connection and keep the order of the source:
+
+- A `--postgres-query` keeps the order of its `ORDER BY`.
+- A table that is split keeps the order of its pages.
+- Anything else has the order in which Postgres returns it, which Postgres does not promise.
+
+`--preserve-input-order` cannot be combined with `--query`.
+
+#### Speed
+
+In one test, silk-chiffon read a table of 100 million rows into an Arrow file in 9.4 to 10.2 seconds with 16 or 24 connections, and in 28 seconds with the default of 4. `psql` took 78 seconds to copy it, as long as silk-chiffon with one connection.
+
+The table had 12 columns of the types `bigint`, `int`, `smallint`, `date`, `timestamptz`, `numeric(12,2)`, `double precision`, `boolean`, and `text`, in 1,772,160 pages, which is 13.5 GiB. Postgres 19 ran in Docker on the same Google Cloud `c3d-standard-30` machine, which has 30 vCPUs, and could keep the whole table in `shared_buffers`. Every command wrote its file to memory, and ran twice. Peak memory is the largest resident set size of the two runs:
+
+| Command                                                          | Seconds    | Peak memory |
+| ---------------------------------------------------------------- | ---------- | ----------- |
+| `psql` with `\copy ... TO ... (FORMAT binary)`                   | 77.8, 78.5 | 17 MiB      |
+| silk-chiffon to Arrow, `--postgres-max-connections 1`            | 78.0, 78.3 | 236 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 4`            | 27.8, 28.3 | 408 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 8`            | 14.3, 15.1 | 553 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 16`           | 9.5, 10.2  | 699 MiB     |
+| silk-chiffon to Arrow, `--postgres-max-connections 24`           | 9.4, 9.5   | 912 MiB     |
+| silk-chiffon to Parquet, `--postgres-max-connections 16`         | 11.1, 11.3 | 2.5 GiB     |
+| DuckDB 2.0.1 `COPY` to Parquet, through its `postgres` extension | 13.7, 13.9 | 3.8 GiB     |
+
+silk-chiffon ran with `--target-partitions 24`. `just benchmark-postgres` runs the `psql` and Arrow commands of this test on a server that you choose.
+
+#### Connection poolers
+
+PgBouncer 1.26.1 works in session and transaction pooling modes, with `max_prepared_statements` at 0 or 100. In statement mode, reads fail with `transaction blocks not allowed in statement pooling mode`, because each read is a transaction.
+
+Each connection holds one of the server connections of PgBouncer at least until its transaction ends, which can be the end of the command. If PgBouncer has no free server connection:
+
+- The connection that every read gets waits for one, for at most PgBouncer's `query_wait_timeout`, and then the command fails. For example, a self-join through a pool of one server connection fails, because its first read keeps that connection.
+- The other connections of a table wait until no range is left, or for at most PgBouncer's `query_wait_timeout`. The read then continues without them.
+
+PgBouncer rejects a setting such as `statement_timeout` in `options`. Set it for the role or the database instead, with `ALTER ROLE` or `ALTER DATABASE`.
+
+#### Consistency and effect on the server
+
+All connections of one `--from` read the same snapshot, which is taken when the command starts. Rows that other sessions insert, update, or delete later do not change the result. Each `--from` has its own snapshot, even in the same database. If two tables have to match, join them in one `--postgres-query`.
+
+The snapshot does not cover every change to the tables themselves. These cases are rare, and the command reports no error for them:
+
+- **Missing rows:** one transaction drops a partition, inserts its rows into another partition, and commits while the read is starting.
+- **Missing rows:** the query or view calls a function, and the table that the function reads is replaced after the command started but before the function first runs, for example with `TRUNCATE` and `INSERT`. In a join, the function can run much later than the command starts.
+- **Additional rows:** another session attaches a partition or adds an inheritance child during the command.
+
+The transaction can stay open until the command ends, which includes sorting and writing the output. While it is open:
+
+- `VACUUM` cannot remove rows in this database that other sessions delete or update.
+- `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and `VACUUM FULL` wait if the command reads their table. New queries on the table then wait behind them.
+- A standby can cancel the read so that it can apply changes from the primary. `max_standby_streaming_delay` limits how long it waits. The standby ends the session while it sends rows, so the error can say only that the connection closed in the middle of a message from Postgres, or, over TLS, that the connection closed without its closing message.
+
+#### Failures
+
+A read cannot resume. If the connection closes or the server cancels a statement, the command fails and has to run again. A failed command leaves no `--to` file. With `--to-many`, files that were completed before the failure can remain.
+
+The timeouts of the server and the role apply:
+
+- `statement_timeout` limits each range of a split table. For a `--postgres-query` or a table that is not split, it limits the whole read.
+- `idle_in_transaction_session_timeout` can close a connection that is not reading, for example while the other side of a join is read. A connection is also idle after each COPY, while silk-chiffon converts and writes the rows that Postgres has already sent, so a short timeout can end the read of a single table. The error then says that Postgres closed the connection after the COPY.
+
+Use `options` to change them for one command:
+
+```bash
+silk-chiffon transform \
+  --from 'postgres://reader@db.example.com/sales/public/orders?options=-c%20statement_timeout%3D0' \
+  --to orders.parquet
+```
+
+If the command fails or you stop it, for example with Ctrl-C, its queries can still be running. Postgres 14 and later cancel them after about a second, unless the server, the role, or `options` sets `client_connection_check_interval` to another value. Servers that are older or run on Windows, and Postgres 14 on macOS, can continue to run a `--postgres-query` until it has rows to send.
 
 ### Seeded live cloud soak
 
@@ -160,7 +467,7 @@ silk-chiffon transform --from-pattern 'shards/*.arrow' --to combined.parquet
 
 Each pattern must match at least one file by default. Add `--allow-unmatched-patterns` when optional shards may be absent; the command still requires another exact or matched input. Exact inputs retain their CLI occurrence order and duplicates. Pattern operands are processed in CLI order after all exact inputs. Within one pattern, matches are sorted by canonical URL and deduplicated before they are collected into homogeneous groups by storage root, format, and container variant. Groups follow the first URL that belongs to each group, and URLs remain sorted within a group, but grouping can move a later URL ahead of an earlier URL from another group. Repeated or overlapping operands intentionally contribute rows again.
 
-This ordering makes input selection deterministic; it does not guarantee output row order. DataFusion may read providers, files, and partitions concurrently and interleave their rows. `--preserve-input-order` is available only for one exact `--from` file written to one output without a query or sort, and it cannot be combined with `--from-pattern`. Use `--sort-by` when the final row order must be defined by data columns.
+This ordering makes input selection deterministic; it does not guarantee output row order. DataFusion may read providers, files, and partitions concurrently and interleave their rows. `--preserve-input-order` is available only for one exact `--from` written to one output without a query or sort, and it cannot be combined with `--from-pattern`. Use `--sort-by` when the final row order must be defined by data columns.
 
 Files grouped from one pattern must have the same structural schema. Separate exact inputs and pattern groups are combined by column name, so columns missing from one group become null there.
 
@@ -231,7 +538,7 @@ silk-chiffon transform --from data.arrow --to active.parquet \
 
 # narrow a timestamp down to a Date32, leaving every other column untouched
 silk-chiffon transform --from data.arrow --to compact.parquet \
-  --query "SELECT * EXCEPT (created_at), arrow_cast(created_at, 'Date32') AS created_at FROM data"
+  --query "SELECT * EXCLUDE (created_at), arrow_cast(created_at, 'Date32') AS created_at FROM data"
 ```
 
 Besides DataFusion's functions, a query can call `farm_fingerprint(value)`, which returns what BigQuery's `FARM_FINGERPRINT` returns for the same string or binary value. Use it to place rows in the buckets a BigQuery table already uses:
@@ -264,6 +571,19 @@ silk-chiffon transform --from logs.arrow --to logs.parquet \
   --parquet-compression zstd \
   --parquet-bloom-column "user_id:fpp=0.001,ndv=1000000"
 ```
+
+Parquet's INTERVAL type stores months, days, and milliseconds as unsigned numbers. An interval column is written with its time truncated to milliseconds. A negative interval is an error, and so is a time longer than about 49.7 days. Cast the column to text to keep the full value:
+
+```bash
+silk-chiffon transform --from events.arrow --to events.parquet \
+  --query "SELECT * REPLACE (CAST(wait AS VARCHAR) AS wait) FROM data"
+```
+
+With `--parquet-arrow-metadata`, which adds the Arrow schema to the file, negative `Interval(YearMonth)` and `Interval(DayTime)` values are written. Only a reader that uses that schema gets them back.
+
+INTERVAL columns are read as `Interval(MonthDayNano)`, unless the file has an Arrow schema that says `Interval(YearMonth)` or `Interval(DayTime)`. The files of one `--from-pattern` must agree on the type. If they do not, pass each file with its own `--from`, which converts them all to `Interval(MonthDayNano)`.
+
+`--parquet-sorted-metadata` records only the sort columns before the first interval column, because Parquet defines no order for intervals.
 
 ### Do it all in one pass
 
@@ -335,9 +655,10 @@ echo 'eval "$(silk-chiffon completions bash)"' >> ~/.bashrc     # persistent
 silk-chiffon uses [`just`](https://github.com/casey/just) as its task runner. Run `just` on its own to list every task.
 
 ```bash
-just build      # release build
-just test       # run the test suite (via cargo nextest)
-just verify     # type-check, format, lint, and regenerate docs/CLI.md
+just build          # release build
+just test           # run the test suite (via cargo nextest)
+just test-postgres  # run the tests that need a Postgres server, which starts in Docker
+just verify         # type-check, format, lint, and regenerate docs/CLI.md
 ```
 
 `just verify` is the pre-push gate. Because it regenerates `docs/CLI.md`, the CLI reference tracks the code without anyone having to remember to update it.

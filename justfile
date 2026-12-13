@@ -65,7 +65,7 @@ lint-fix-linux: _check-zigbuild
 alias lint := lint-fix
 
 docs:
-    cargo run --features docs,gcs,s3,bigquery --example gen-docs
+    cargo run --features docs,gcs,s3,bigquery,postgres --example gen-docs
     dprint fmt docs/CLI.md
 
 test-bigquery:
@@ -82,11 +82,16 @@ check-bigquery-features:
     cargo check --no-default-features --features bigquery
     cargo check --no-default-features --features gcs,bigquery
     cargo check --no-default-features --features s3,bigquery
-    cargo check --no-default-features --features local-bare-paths,gcs,s3,bigquery
+    cargo check --no-default-features --features postgres
+    cargo check --no-default-features --features local-bare-paths,gcs,s3,bigquery,postgres
     cargo check --all-features
 
 test-bigquery-live:
     cargo test -p silk-chiffon-input-bigquery --lib provider::tests::live_small_table_writes_arrow_and_parquet -- --ignored --exact
+
+# run the Postgres tests that need a server; see scripts/test_postgres.py
+test-postgres *args:
+    RUST_BACKTRACE=1 uv run scripts/test_postgres.py {{args}}
 
 test-bigquery-benchmark:
     uv run python -W error::ResourceWarning -m unittest scripts/tests/test_bqs_benchmark.py
@@ -98,6 +103,11 @@ benchmark-bigquery *args: build-native test-bigquery-benchmark
 [positional-arguments]
 benchmark-export *args:
     uv run scripts/bench_export.py "$@"
+
+# time reads of a Postgres table against psql; see scripts/bench_postgres.py
+[positional-arguments]
+benchmark-postgres *args:
+    uv run scripts/bench_postgres.py "$@"
 
 test-cloud-live-soak:
     cargo test --test cloud_live_soak live_seeded_mixed_input_cross_provider_soak -- --ignored --exact --nocapture

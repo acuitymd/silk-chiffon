@@ -1,0 +1,40 @@
+[package]
+name = "silk-chiffon-input-postgres"
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+rust-version.workspace = true
+description = "Postgres input for Silk Chiffon"
+
+[dependencies]
+anyhow.workspace = true
+arrow.workspace = true
+arrow-schema = { version = "^60.2.0", features = ["canonical_extension_types"] }
+async-trait.workspace = true
+clap.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
+futures.workspace = true
+parking_lot.workspace = true
+percent-encoding = "^2.3.2"
+postgres-protocol = "^0.6.13"
+postgres_rustls = "^0.1.6"
+rustls = "^0.23.48"
+rustls-platform-verifier = "^0.7.1"
+silk-chiffon-core = { path = "../silk-chiffon-core" }
+thiserror.workspace = true
+tokio = { version = "^1.54.1", features = ["net", "rt", "sync", "time"] }
+tokio-postgres = "^0.7.19"
+url.workspace = true
+
+[dev-dependencies]
+datafusion = { workspace = true, features = ["default"] }
+rand = "^0.10.4"
+tempfile = "^3.27.0"
+tokio = { version = "^1.54.1", features = ["io-util", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

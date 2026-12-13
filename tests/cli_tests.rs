@@ -677,3 +677,53 @@ fn test_cli_bloom_filter_prefix_with_exclusion() {
         "person.age should NOT have bloom filter"
     );
 }
+
+#[test]
+fn an_error_names_each_cause_once() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.parquet");
+    TestFile::write_parquet_batch(
+        &input,
+        &TestBatch::simple_with(&[1, 2, 3], &["a", "b", "c"]),
+    );
+    let file = temp_dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args(["transform", "--from", input.to_str().unwrap(), "--to"])
+        .arg(file.join("output.arrow"))
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.matches("os error 20").count(), 1, "{stderr}");
+}
+
+#[test]
+fn a_failed_file_output_names_each_cause_once() {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.parquet");
+    TestFile::write_parquet_batch(
+        &input,
+        &TestBatch::simple_with(&[1, 2, 3], &["a", "b", "c"]),
+    );
+    let mut bytes = std::fs::read(&input).unwrap();
+    // the first page header, which follows the 4-byte magic number
+    bytes[4..12].fill(0xFF);
+    std::fs::write(&input, bytes).unwrap();
+
+    let output = cargo::cargo_bin_cmd!("silk-chiffon")
+        .args(["transform", "--from", input.to_str().unwrap(), "--to"])
+        .arg(temp_dir.path().join("output.arrow"))
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.starts_with("Error: file output failed after 0 completed output(s)\n"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("Parquet error").count(), 1, "{stderr}");
+}

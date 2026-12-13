@@ -70,7 +70,7 @@ pub use error::StorageError;
 pub use handle::{InputHandle, OutputTarget, PreparedOutputTarget};
 pub use hash::{HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
 pub use input::InputObject;
-pub use location::{Location, LocationInput};
+pub use location::{Location, LocationInput, redact_passwords};
 pub use object_store::RetryConfig;
 pub use output::{ExistingOutput, OutputPreparation};
 pub use pattern::LocationPattern;
