@@ -114,12 +114,22 @@ impl FromIterator<(HashAlgorithm, String)> for ObjectDigests {
     }
 }
 
+/// Values supplied by GCS in the upload completion response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GcsUploadInfo {
+    /// Exact object generation, when the response included one.
+    pub generation: Option<String>,
+    /// Entity tag, when the response included one.
+    pub etag: Option<String>,
+}
+
 /// One object an upload made durable, with the size and digests of the bytes it wrote.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UploadedObject {
     url: Url,
     bytes_written: u64,
     digests: ObjectDigests,
+    gcs: Option<GcsUploadInfo>,
 }
 
 impl UploadedObject {
@@ -129,7 +139,18 @@ impl UploadedObject {
             url,
             bytes_written,
             digests,
+            gcs: None,
         }
+    }
+
+    pub(crate) fn with_gcs_info(mut self, info: GcsUploadInfo) -> Self {
+        self.gcs = Some(info);
+        self
+    }
+
+    /// Returns values reported by GCS for this exact upload.
+    pub fn gcs_info(&self) -> Option<&GcsUploadInfo> {
+        self.gcs.as_ref()
     }
 
     /// Returns the object's canonical URL.

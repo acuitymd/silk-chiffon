@@ -12,13 +12,22 @@ description = "Object storage integration for Silk Chiffon"
 
 [features]
 default = ["local-bare-paths"]
-gcs = ["dep:base64", "dep:http", "dep:http-body-util", "object_store/gcp"]
+gcs = [
+  "dep:async-stream",
+  "dep:base64",
+  "dep:googleapis-tonic-google-storage-v2",
+  "dep:http",
+  "dep:http-body-util",
+  "dep:tonic",
+  "object_store/gcp",
+]
 local = ["object_store/fs"]
 local-bare-paths = ["local"]
 s3 = ["object_store/aws"]
 
 [dependencies]
 anyhow.workspace = true
+async-stream = { version = "0.3.6", optional = true }
 async-trait.workspace = true
 base64 = { version = "^0.22.1", optional = true }
 bytes = "^1.12.2"
@@ -27,6 +36,7 @@ clap.workspace = true
 crc32c = "^0.6.9"
 futures.workspace = true
 glob.workspace = true
+googleapis-tonic-google-storage-v2 = { version = "0.43.0", default-features = false, features = ["bytes", "hash-map"], optional = true }
 http = { version = "^1.5.0", optional = true }
 http-body-util = { version = "^0.1.5", optional = true }
 humantime.workspace = true
@@ -38,6 +48,7 @@ sha2 = "^0.11.2"
 thiserror.workspace = true
 tokio = { version = "^1.54.1", features = ["fs", "rt", "sync"] }
 tokio-util.workspace = true
+tonic = { version = "^0.14.9", features = ["tls-aws-lc", "tls-webpki-roots"], optional = true }
 url.workspace = true
 
 [dev-dependencies]

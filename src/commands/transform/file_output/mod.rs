@@ -18,8 +18,7 @@ use silk_chiffon_core::{
     DataSink, SinkBinding, SinkBindingConfig, SinkCompletion, TransformBinding, TransformBindings,
 };
 use silk_chiffon_storage::{
-    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
-    StorageSession, UploadedObject,
+    LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession, UploadedObject,
 };
 use tokio::task::JoinSet;
 
@@ -37,9 +36,7 @@ pub(super) enum FileOutputRequest {
     Exact {
         target: String,
         exclude_columns: Vec<String>,
-        create_dirs: bool,
-        overwrite: bool,
-        hashes: HashAlgorithms,
+        preparation: OutputPreparation,
     },
     Template {
         pattern: String,
@@ -48,9 +45,7 @@ pub(super) enum FileOutputRequest {
         max_open_partitions: Option<usize>,
         memory_budget: usize,
         exclude_columns: Vec<String>,
-        create_dirs: bool,
-        overwrite: bool,
-        hashes: HashAlgorithms,
+        preparation: OutputPreparation,
     },
 }
 
@@ -84,19 +79,14 @@ impl<'a> FileOutputBinder<'a> {
             FileOutputRequest::Exact {
                 target: reference,
                 exclude_columns,
-                create_dirs,
-                overwrite,
-                hashes,
+                preparation,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 let location = LocationInput::parse(&reference)
                     .with_context(|| format!("while parsing exact file output {reference:?}"))?;
                 let target = self
                     .storage
-                    .prepare_output_target(
-                        &location,
-                        &output_preparation(overwrite, create_dirs, hashes),
-                    )
+                    .prepare_output_target(&location, &preparation)
                     .await
                     .with_context(|| format!("while preparing exact file output {reference:?}"))?;
                 let format = self.format_for_target(&target, &reference)?;
@@ -118,9 +108,7 @@ impl<'a> FileOutputBinder<'a> {
                 max_open_partitions,
                 memory_budget,
                 exclude_columns,
-                create_dirs,
-                overwrite,
-                hashes,
+                preparation,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 validate_partition_columns_primitive(output_schema, &partition_fields)?;
@@ -170,7 +158,7 @@ impl<'a> FileOutputBinder<'a> {
                         partition_fields,
                         template,
                         exclude_columns,
-                        preparation: output_preparation(overwrite, create_dirs, hashes),
+                        preparation,
                     },
                     strategy,
                     max_open,
@@ -827,35 +815,22 @@ impl PartitionProjection {
     }
 }
 
-fn output_preparation(
-    overwrite: bool,
-    create_dirs: bool,
-    hashes: HashAlgorithms,
-) -> OutputPreparation {
-    OutputPreparation::new(
-        if overwrite {
-            ExistingOutput::Allow
-        } else {
-            ExistingOutput::RejectIfObserved
-        },
-        create_dirs,
-    )
-    .with_hashes(hashes)
-}
-
 fn completed_output(
     completion: &SinkCompletion,
     partition_fields: Vec<report::PartitionFieldValue>,
 ) -> CompletedFileOutput {
     let objects = completion.durable_objects();
-    // A digest describes one object, and every file format writes exactly one per output.
-    let hashes = match objects {
-        [object] => object
-            .digests()
-            .iter()
-            .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
-            .collect(),
-        _ => BTreeMap::new(),
+    // The report has one metadata field per output entry, so it needs one unambiguous object.
+    let (hashes, gcs) = match objects {
+        [object] => (
+            object
+                .digests()
+                .iter()
+                .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
+                .collect(),
+            object.gcs_info().cloned(),
+        ),
+        _ => (BTreeMap::new(), None),
     };
     CompletedFileOutput {
         durable_locations: completion
@@ -865,6 +840,7 @@ fn completed_output(
         rows_written: completion.rows_written(),
         bytes_written: objects.iter().map(UploadedObject::bytes_written).sum(),
         hashes,
+        gcs,
         partition_fields,
     }
 }
@@ -1075,7 +1051,10 @@ mod tests {
                 template: OutputTargetTemplate::new(pattern.to_string_lossy().into_owned())
                     .unwrap(),
                 exclude_columns: Vec::new(),
-                preparation: OutputPreparation::new(ExistingOutput::Allow, false),
+                preparation: OutputPreparation::new(
+                    silk_chiffon_storage::ExistingOutput::Allow,
+                    false,
+                ),
             },
             strategy,
             max_open: NonZeroUsize::new(limit).unwrap(),
