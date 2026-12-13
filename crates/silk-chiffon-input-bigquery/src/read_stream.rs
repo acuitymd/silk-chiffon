@@ -26,7 +26,7 @@ use crate::{
     resources::CommandResources,
     retry::{
         BackoffPolicy, JitterSource, ReadRowsFailure, RetryBudget, RetryDecision, RetryReason,
-        Sleeper, classify_read_rows,
+        Sleeper, StatusDetails, classify_read_rows,
     },
     session::StreamName,
     snapshot::MonotonicClock,
@@ -163,6 +163,7 @@ pub(crate) fn read_rows_stream(
             1,
             AcceptedOffset::default(),
             RetryReason::LocalResource,
+            None,
         )
     })?;
     let started = partition.resources.clock.elapsed();
@@ -179,6 +180,7 @@ pub(crate) fn read_rows_stream(
             1,
             AcceptedOffset::default(),
             RetryReason::LocalResource,
+            None,
         )
     })?;
     let reservation = MemoryConsumer::new(format!(
@@ -264,8 +266,9 @@ impl ReadRowsStreamState {
                 }
             }
 
-            let (timeout, session_limited) =
-                self.wait_timeout().map_err(|reason| self.error(reason))?;
+            let (timeout, session_limited) = self
+                .wait_timeout()
+                .map_err(|reason| self.read_error(reason))?;
             let message = tokio::time::timeout(
                 timeout,
                 self.current.as_mut().expect("the stream was opened").next(),
@@ -280,7 +283,7 @@ impl ReadRowsStreamState {
                 }
                 Ok(None) => return Ok(None),
                 Err(_) if session_limited => {
-                    return Err(self.error(RetryReason::SessionExpired));
+                    return Err(self.read_error(RetryReason::SessionExpired));
                 }
                 Err(_) => {
                     self.current = None;
@@ -290,7 +293,7 @@ impl ReadRowsStreamState {
             };
             #[cfg(test)]
             self.transition(crate::fault::Phase::ReadResponse)
-                .map_err(|reason| self.error(reason))?;
+                .map_err(|reason| self.read_error(reason))?;
             self.response_ordinal = self.response_ordinal.saturating_add(1);
             self.metrics.responses.add(1);
             if let Some(batch) = self.decode(response).await? {
@@ -339,24 +342,24 @@ impl ReadRowsStreamState {
         self.metrics.serialized_bytes.add(serialized_bytes);
         #[cfg(test)]
         self.transition(crate::fault::Phase::SerializedAdmission)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         self.reservation
             .try_resize(serialized_bytes)
-            .map_err(|_| self.error(RetryReason::LocalResource))?;
+            .map_err(|_| self.read_error(RetryReason::LocalResource))?;
         #[cfg(test)]
         self.transition(crate::fault::Phase::DecodePermit)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         let permit = Arc::clone(&self.resources.decode_permits)
             .acquire_owned()
             .await
-            .map_err(|_| self.error(RetryReason::LocalResource))?;
+            .map_err(|_| self.read_error(RetryReason::LocalResource))?;
         let schema = self.session_schema.clone();
         let codec = RowPayloadCodec::from(self.args.response_compression);
         let limit = self.resources.decode_limit;
         let blocking_decode_gate = Arc::clone(&self.resources.blocking_decode_gate);
         #[cfg(test)]
         self.transition(crate::fault::Phase::PrepareDecode)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         let prepared = tokio::task::spawn_blocking(move || {
             blocking_decode_gate.enter(BlockingDecodePhase::Prepare);
             let rows = SerializedRows::from_response(response, &schema, codec, limit)?;
@@ -367,30 +370,30 @@ impl ReadRowsStreamState {
             .transpose()
         })
         .await
-        .map_err(|_| self.error(RetryReason::Decode))?
-        .map_err(|_| self.error(classify_read_rows(ReadRowsFailure::Decode).reason()))?;
+        .map_err(|_| self.read_error(RetryReason::Decode))?
+        .map_err(|_| self.read_error(classify_read_rows(ReadRowsFailure::Decode).reason()))?;
         let Some((rows, upper_bound)) = prepared else {
             drop(permit);
             return Ok(None);
         };
         #[cfg(test)]
         self.transition(crate::fault::Phase::DecodedAdmission)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         self.reservation
             .try_resize(upper_bound)
-            .map_err(|_| self.error(RetryReason::LocalResource))?;
+            .map_err(|_| self.read_error(RetryReason::LocalResource))?;
         let schema = self.session_schema.clone();
         let blocking_decode_gate = Arc::clone(&self.resources.blocking_decode_gate);
         #[cfg(test)]
         self.transition(crate::fault::Phase::Decode)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         let decoded = tokio::task::spawn_blocking(move || {
             blocking_decode_gate.enter(BlockingDecodePhase::Decode);
             rows.decode(&schema, limit)
         })
         .await
-        .map_err(|_| self.error(RetryReason::Decode))?
-        .map_err(|_| self.error(classify_read_rows(ReadRowsFailure::Decode).reason()))?;
+        .map_err(|_| self.read_error(RetryReason::Decode))?
+        .map_err(|_| self.read_error(classify_read_rows(ReadRowsFailure::Decode).reason()))?;
         drop(permit);
         self.accept(&decoded)
     }
@@ -403,7 +406,7 @@ impl ReadRowsStreamState {
         let next_offset = self
             .accepted_offset
             .checked_advance(row_count)
-            .map_err(|_| self.error(RetryReason::OffsetOverflow))?;
+            .map_err(|_| self.read_error(RetryReason::OffsetOverflow))?;
         let bytes = decoded.bytes();
         self.metrics
             .decoded_arrow_bytes
@@ -411,17 +414,17 @@ impl ReadRowsStreamState {
         let projected = decoded
             .record_batch()
             .project(&self.batch_projection)
-            .map_err(|_| self.error(RetryReason::Schema))?;
+            .map_err(|_| self.read_error(RetryReason::Schema))?;
         let output = RecordBatch::try_new_with_options(
             Arc::clone(&self.output_schema),
             projected.columns().to_vec(),
             &RecordBatchOptions::new().with_row_count(Some(row_count)),
         )
-        .map_err(|_| self.error(RetryReason::Schema))?;
+        .map_err(|_| self.read_error(RetryReason::Schema))?;
 
         #[cfg(test)]
         self.transition(crate::fault::Phase::AcceptOffset)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         self.accepted_offset.commit(next_offset);
         self.metrics.output_rows.add(row_count);
         if row_count > 0 {
@@ -436,20 +439,21 @@ impl ReadRowsStreamState {
 
     async fn retry_or_fail(&mut self, failure: AttemptFailure) -> datafusion::common::Result<()> {
         let now = self.resources.clock.elapsed();
+        let grpc_status = failure.grpc_status();
         if now >= self.retry_budget.effective_deadline() {
-            return Err(self.error(self.deadline_reason()));
+            return Err(self.read_error_with_grpc_status(self.deadline_reason(), grpc_status));
         }
         if let AttemptFailure::Terminal(reason) = failure {
-            return Err(self.error(reason));
+            return Err(self.read_error(reason));
         }
         let decision = failure.decision();
         if let RetryDecision::Permanent { reason, .. } = decision {
-            return Err(self.error(reason));
+            return Err(self.read_error_with_grpc_status(reason, grpc_status));
         }
         if let Some(started) = self.accepted_progress_started {
             let elapsed = now
                 .checked_sub(started)
-                .ok_or_else(|| self.error(RetryReason::RetryBudgetExhausted))?;
+                .ok_or_else(|| self.read_error(RetryReason::RetryBudgetExhausted))?;
             self.failure_streak = self.backoff.failure_streak_after_progress(
                 self.failure_streak,
                 self.accepted_progress_rows,
@@ -463,11 +467,11 @@ impl ReadRowsStreamState {
         self.failure_streak = self
             .failure_streak
             .checked_add(1)
-            .ok_or_else(|| self.error(RetryReason::RetryBudgetExhausted))?;
+            .ok_or_else(|| self.read_error(RetryReason::RetryBudgetExhausted))?;
         let backoff = self
             .backoff
             .full_jitter(self.failure_streak, self.resources.jitter.sample())
-            .map_err(|_| self.error(RetryReason::RetryBudgetExhausted))?;
+            .map_err(|_| self.read_error(RetryReason::RetryBudgetExhausted))?;
         let retry_delay = decision
             .delay(backoff)
             .expect("only retry decisions reach delay planning");
@@ -479,11 +483,13 @@ impl ReadRowsStreamState {
                 self.rpc_attempt,
                 retry_delay,
             )
-            .map_err(|_| self.error(RetryReason::RetryBudgetExhausted))?;
+            .map_err(|_| {
+                self.read_error_with_grpc_status(RetryReason::RetryBudgetExhausted, grpc_status)
+            })?;
         self.metrics.retries.add(1);
         #[cfg(test)]
         self.transition(crate::fault::Phase::RetryDelay)
-            .map_err(|reason| self.error(reason))?;
+            .map_err(|reason| self.read_error(reason))?;
         if !plan.delay().is_zero() {
             self.resources.sleeper.sleep(plan.delay()).await;
             self.metrics.retry_delay_time.add_duration(plan.delay());
@@ -516,8 +522,22 @@ impl ReadRowsStreamState {
         }
     }
 
-    fn error(&self, reason: RetryReason) -> DataFusionError {
-        stream_error(self.ordinal, self.rpc_attempt, self.accepted_offset, reason)
+    fn read_error(&self, reason: RetryReason) -> DataFusionError {
+        self.read_error_with_grpc_status(reason, None)
+    }
+
+    fn read_error_with_grpc_status(
+        &self,
+        reason: RetryReason,
+        grpc_status: Option<&tonic::Status>,
+    ) -> DataFusionError {
+        stream_error(
+            self.ordinal,
+            self.rpc_attempt,
+            self.accepted_offset,
+            reason,
+            grpc_status.map(GrpcStatusContext::from_status),
+        )
     }
 
     #[cfg(test)]
@@ -560,6 +580,15 @@ enum AttemptFailure {
 }
 
 impl AttemptFailure {
+    fn grpc_status(&self) -> Option<&tonic::Status> {
+        match self {
+            Self::Transport(StorageTransportError::Status(status)) | Self::Status(status) => {
+                Some(status)
+            }
+            _ => None,
+        }
+    }
+
     fn decision(&self) -> RetryDecision {
         match self {
             Self::Transport(StorageTransportError::Status(status)) | Self::Status(status) => {
@@ -631,6 +660,7 @@ fn stream_error(
     attempt: u32,
     accepted_offset: AcceptedOffset,
     reason: RetryReason,
+    status: Option<GrpcStatusContext>,
 ) -> DataFusionError {
     DataFusionError::External(Box::new(StreamReadError {
         operation: READ_ROWS_OPERATION,
@@ -638,7 +668,40 @@ fn stream_error(
         attempt,
         accepted_offset,
         reason,
+        status,
     }))
+}
+
+/// The typed parts of a gRPC status worth logging when a ReadRows attempt fails.
+///
+/// The provider's free-text status message is deliberately left out: like stream names and
+/// status detail payloads elsewhere in this crate, it can carry provider identifiers.
+#[derive(Debug)]
+struct GrpcStatusContext {
+    code: tonic::Code,
+    storage_error: Option<&'static str>,
+}
+
+impl GrpcStatusContext {
+    fn from_status(status: &tonic::Status) -> Self {
+        Self {
+            code: status.code(),
+            storage_error: StatusDetails::parse(status)
+                .ok()
+                .and_then(|details| details.storage_error_code())
+                .map(|code| code.as_str_name()),
+        }
+    }
+}
+
+impl fmt::Display for GrpcStatusContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "grpc_code={:?}({})", self.code, self.code as i32)?;
+        if let Some(storage_error) = self.storage_error {
+            write!(formatter, " storage_error={storage_error}")?;
+        }
+        Ok(())
+    }
 }
 
 struct StreamReadError {
@@ -647,6 +710,7 @@ struct StreamReadError {
     attempt: u32,
     accepted_offset: AcceptedOffset,
     reason: RetryReason,
+    status: Option<GrpcStatusContext>,
 }
 
 impl fmt::Display for StreamReadError {
@@ -660,7 +724,11 @@ impl fmt::Display for StreamReadError {
             self.attempt,
             self.accepted_offset.get(),
             reason_name(self.reason)
-        )
+        )?;
+        if let Some(status) = &self.status {
+            write!(formatter, " {status}")?;
+        }
+        Ok(())
     }
 }
 
@@ -673,6 +741,7 @@ impl fmt::Debug for StreamReadError {
             .field("attempt", &self.attempt)
             .field("accepted_offset", &self.accepted_offset)
             .field("reason", &self.reason)
+            .field("status", &self.status)
             .finish()
     }
 }
@@ -1323,6 +1392,67 @@ mod tests {
             .find(|metric| metric.value().name() == "decode_time")
             .unwrap();
         assert!(decode_time.value().as_usize() > 0);
+    }
+
+    #[tokio::test]
+    async fn permanent_grpc_status_error_names_the_code_without_the_provider_message() {
+        use prost::Message;
+
+        use crate::proto::{
+            Any,
+            bigquery_storage::{StorageError, storage_error::StorageErrorCode},
+            rpc::Status as RpcStatus,
+        };
+
+        let storage_error = tonic::Status::with_details(
+            tonic::Code::Unavailable,
+            "provider-message-sentinel",
+            RpcStatus {
+                code: tonic::Code::Unavailable as i32,
+                message: "provider-detail-message-sentinel".to_owned(),
+                details: vec![Any {
+                    type_url: "type.googleapis.com/google.cloud.bigquery.storage.v1.StorageError"
+                        .to_owned(),
+                    value: StorageError {
+                        code: StorageErrorCode::InvalidStreamState as i32,
+                        entity: "secret-stream-name".to_owned(),
+                        error_message: "provider-storage-message-sentinel".to_owned(),
+                    }
+                    .encode_to_vec(),
+                }],
+            }
+            .encode_to_vec()
+            .into(),
+        );
+        let cases = [
+            (
+                tonic::Status::internal("provider-message-sentinel"),
+                "reason=grpc-status grpc_code=Internal(13)",
+            ),
+            (
+                storage_error,
+                "reason=grpc-status grpc_code=Unavailable(14) \
+                 storage_error=INVALID_STREAM_STATE",
+            ),
+        ];
+
+        for (status, suffix) in cases {
+            let fixture = fixture(vec![OpenAction::Status(status)]);
+            let mut batches = read_rows_stream(fixture.partition).unwrap();
+            let error = batches.next().await.unwrap().unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "External error: BigQuery Storage Read operation failed: \
+                     operation=storage.read-rows partition=0 attempt=1 \
+                     accepted_offset=0 {suffix}"
+                )
+            );
+            assert!(!format!("{error:?}").contains("sentinel"));
+            assert!(!format!("{error:?}").contains("secret"));
+            assert_eq!(fixture.rpc.observations().len(), 1);
+        }
     }
 
     #[test]
