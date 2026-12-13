@@ -570,23 +570,34 @@ impl Sink {
         }
 
         let mut sorting_columns = Vec::new();
+        let leaf_columns = parquet_schema(schema)?;
 
         for sort_col in output_ordering {
-            let column_idx = schema
+            schema
                 .index_of(sort_col.name())
                 .map_err(|_| anyhow!("Sort column '{}' not found in schema", sort_col.name()))?;
+            // The metadata numbers leaf columns, so a column after a struct has a larger number than
+            // its Arrow index. Parquet defines no order for a nested column, which has no leaf of its own.
+            let Some(leaf_idx) = leaf_columns
+                .columns()
+                .iter()
+                .position(|column| column.path().parts() == [sort_col.name()])
+            else {
+                break;
+            };
 
             let descending = sort_col.direction() == SortDirection::Descending;
 
             sorting_columns.push(SortingColumn {
-                column_idx: i32::try_from(column_idx)
+                column_idx: i32::try_from(leaf_idx)
                     .map_err(|_| anyhow!("Column index out of range"))?,
                 descending,
                 nulls_first: sort_col.null_placement() == NullPlacement::First,
             });
         }
 
-        Ok(builder.set_sorting_columns(Some(sorting_columns)))
+        let sorting_columns = (!sorting_columns.is_empty()).then_some(sorting_columns);
+        Ok(builder.set_sorting_columns(sorting_columns))
     }
 }
 
