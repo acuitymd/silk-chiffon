@@ -212,6 +212,14 @@ Each digest of a file is computed in write order on one core at a time, and the 
 
 With `--target-partitions 24` on that VM, `--output-hash md5` added 1.0 to 1.7% to the wall time of the same build without the flag, and all four digests added 2.7 to 3.3%. That held for the export stage of `scripts/bench_export.py --data export` on 200 million rows, which wrote 810 lz4 Parquet files to local disk there. It also held for the same rows written as one file per year, six files of 330 MiB. Both runs used `--to-many`, and no `--to` run was measured.
 
+### Stop a transform
+
+On Unix, SIGINT (Ctrl-C) and SIGTERM stop a transform the way an error does. If a writer receives the interruption while reading batches, it aborts the unfinished upload. For a local output, this removes the staging file, such as `<file>#1`. A writer already finalizing an output can still complete it. Completed files stay, and `--list-outputs` names them.
+
+After cleanup, the command ends with the same signal. A shell reports status 130 for SIGINT or 143 for SIGTERM. Ctrl-C also stops a foreground Bash script waiting for the transform when both receive SIGINT and the script uses Bash's default handling. If stderr is blocked, the command still exits by signal and may omit the error message.
+
+If the kernel delivers a second signal while the transform is handling the first, the process ends with the second signal and leaves whatever cleanup has yet to remove. A signal that the process already ignores stays ignored. This includes SIGINT for a command that a shell script starts in the background with job control disabled. Only `transform` installs these handlers.
+
 ### Reshape with SQL
 
 `--query` runs a DataFusion query over the input, which is registered as a table named `data`. Filter it, or re-cast a column's type and keep the rest:

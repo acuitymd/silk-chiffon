@@ -2,6 +2,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
 use crate::{
     PartitionStrategy, PresentationPreference, SortSpec, TransformCommand, default_thread_budget,
+    interrupt::Interrupt,
 };
 use anyhow::{Result, anyhow};
 use camino::Utf8Path;
@@ -44,6 +45,17 @@ const SORT_POOL_PERCENT: usize = 75;
 const POOL_PERCENT: usize = 25;
 
 pub(crate) async fn run(args: TransformCommand) -> Result<()> {
+    let (interrupt, listener) = Interrupt::listen()?;
+    let result = tokio::select! {
+        result = transform(args, &interrupt) => result,
+        interrupted = interrupt.before_writing() => Err(interrupted.into()),
+    };
+    // A signal can reach the handler after the last poll of the transform.
+    drop(listener);
+    interrupt.finish(result)
+}
+
+async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> {
     let started = Instant::now();
     let TransformCommand {
         inputs,
@@ -326,7 +338,7 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
                     validate_excluded_columns(&schema, &exclude_columns)?;
                     projection_indices_excluding(&schema, &exclude_columns)
                 };
-                let mut stream = begin_execution(prepared, max_spill_size)?;
+                let mut stream = begin_execution(prepared, max_spill_size, interrupt)?;
                 if let Some(indices) = projection {
                     stream = project_stream(stream, indices)?;
                 }
@@ -417,7 +429,10 @@ pub(crate) async fn run(args: TransformCommand) -> Result<()> {
         Ok(())
     };
     let report = match output
-        .write(begin_execution(prepared, max_spill_size)?, list_schema)
+        .write(
+            begin_execution(prepared, max_spill_size, interrupt)?,
+            list_schema,
+        )
         .await
     {
         Ok(report) => report,
@@ -668,13 +683,14 @@ fn to_title_case(s: &str) -> String {
 fn begin_execution(
     prepared: PreparedPipeline,
     max_spill_size: Option<usize>,
+    interrupt: &Interrupt,
 ) -> Result<SendableRecordBatchStream> {
     let limit = max_spill_size.map_or(DEFAULT_MAX_TEMP_DIRECTORY_SIZE, |size| size as u64);
     let stream = prepared.begin_execution()?.into_sendable_stream();
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
+    Ok(interrupt.stop(Box::pin(RecordBatchStreamAdapter::new(
         stream.schema(),
         stream.map_err(move |error| explain_spill_limit(error, limit)),
-    )))
+    ))))
 }
 
 // DataFusion reports the spill limit as an I/O error from its spill writer,
