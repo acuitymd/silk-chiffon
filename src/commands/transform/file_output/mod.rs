@@ -19,8 +19,7 @@ use silk_chiffon_core::{
 };
 use silk_chiffon_storage::{
     LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession, UploadedObject,
-    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
-    StorageSession, UploadedObject, redact_passwords,
+    redact_passwords,
 };
 use tokio::task::JoinSet;
 
