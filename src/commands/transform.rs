@@ -189,8 +189,9 @@ async fn transform(args: TransformCommand, interrupt: &Interrupt) -> Result<()> 
                 Some(crate::registration::InputSchemeOwner::ServiceInput(index)) => {
                     anyhow::bail!(
                         "service input {:?} does not support --from-pattern \
-                         {pattern:?}; use --from",
-                        service_inputs[*index].name()
+                         {:?}; use --from",
+                        service_inputs[*index].name(),
+                        silk_chiffon_storage::redact_passwords(pattern)
                     );
                 }
                 None => anyhow::bail!("unsupported input scheme {scheme:?}"),
