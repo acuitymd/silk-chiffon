@@ -19,6 +19,8 @@ use silk_chiffon_core::{
 };
 use silk_chiffon_storage::{
     LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession, UploadedObject,
+    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
+    StorageSession, UploadedObject, redact_passwords,
 };
 use tokio::task::JoinSet;
 
@@ -82,8 +84,10 @@ impl<'a> FileOutputBinder<'a> {
                 preparation,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
-                let location = LocationInput::parse(&reference)
-                    .with_context(|| format!("while parsing exact file output {reference:?}"))?;
+                let location = LocationInput::parse(&reference).with_context(|| {
+                    let reference = redact_passwords(&reference);
+                    format!("while parsing exact file output {reference:?}")
+                })?;
                 let target = self
                     .storage
                     .prepare_output_target(&location, &preparation)
@@ -118,8 +122,10 @@ impl<'a> FileOutputBinder<'a> {
                     );
                 }
 
-                let template = OutputTargetTemplate::new(pattern.clone())
-                    .with_context(|| format!("invalid file output template {pattern:?}"))?;
+                let template = OutputTargetTemplate::new(pattern.clone()).with_context(|| {
+                    let pattern = redact_passwords(&pattern);
+                    format!("invalid file output template {pattern:?}")
+                })?;
                 let mut referenced_fields = template
                     .referenced_fields()
                     .with_context(|| format!("invalid file output template {pattern:?}"))?;
@@ -347,9 +353,8 @@ impl fmt::Display for FileOutputFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "file output failed after {} completed output(s): {:#}",
-            self.report.outputs().len(),
-            self.primary
+            "file output failed after {} completed output(s)",
+            self.report.outputs().len()
         )
     }
 }
@@ -1088,7 +1093,7 @@ mod tests {
 
         assert_eq!(aborts.load(Ordering::SeqCst), 1);
         assert!(failure.report().outputs().is_empty());
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(message.contains("primary write failure"), "{message}");
         assert!(message.contains("cleanup failure"), "{message}");
     }
@@ -1206,7 +1211,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"
@@ -1256,11 +1261,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            failure
-                .to_string()
-                .contains("scripted open failure for b.arrow")
-        );
+        assert!(format!("{:#}", failure.primary).contains("scripted open failure for b.arrow"));
         assert!(failure.report().outputs().is_empty());
         let state = state.lock().unwrap();
         assert_eq!(state.active, 0);
@@ -1296,7 +1297,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"

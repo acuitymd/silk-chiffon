@@ -24,8 +24,8 @@ silk-chiffon-inspection-output = { path = "../silk-chiffon-inspection-output" }
 silk-chiffon-storage = { path = "../silk-chiffon-storage", default-features = false }
 tabled = { version = "^0.22.0", features = ["ansi"] }
 tokio = { version = "^1.54.1", features = ["rt", "sync"] }
-vortex = { version = "^0.95.0", features = ["files", "object_store", "tokio"] }
-vortex-datafusion = "^0.95.0"
+vortex = { version = "^0.96.0", features = ["files", "object_store", "tokio"] }
+vortex-datafusion = "^0.96.0"
 
 [dev-dependencies]
 silk-chiffon-storage = { path = "../silk-chiffon-storage", default-features = false, features = ["local"] }
