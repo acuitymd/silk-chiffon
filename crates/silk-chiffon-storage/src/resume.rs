@@ -1,6 +1,6 @@
 //! Downloads that continue where a lost connection left them.
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::{
@@ -10,6 +10,7 @@ use futures::{
 use object_store::{
     GetOptions, GetRange, GetResult, GetResultPayload, ObjectStore, Result, path::Path,
 };
+use tokio::time::Instant;
 
 /// How much a request has to deliver before the download can continue with another one. Otherwise, a
 /// server that sends a little and then hangs, each time, would never end the download.
@@ -20,11 +21,16 @@ const MIN_PROGRESS: u64 = 8 * 1024 * 1024;
 /// `object_store` also continues one, but its time for retries starts with the download, so a
 /// connection that is lost late in a long download would end it without a single retry. Here, each
 /// further request has all the retries again.
+///
+/// `retry_timeout` is that time for retries. A reader that pauses can use it up, and a server can close
+/// a connection that nobody reads from.
 pub(crate) async fn get_resuming(
     store: &Arc<dyn ObjectStore>,
     location: &Path,
     options: GetOptions,
+    retry_timeout: Duration,
 ) -> Result<GetResult> {
+    let requested = Instant::now();
     let result = store.get_opts(location, options.clone()).await?;
     let Some(e_tag) = result.meta.e_tag.clone() else {
         // nothing would show that the rest comes from the same object
@@ -43,6 +49,9 @@ pub(crate) async fn get_resuming(
         },
         left: range.clone(),
         body: result.into_stream(),
+        retry_timeout,
+        requested,
+        waited: requested.elapsed(),
         delivered: 0,
     };
     let body = stream::try_unfold(download, async |mut download| {
@@ -63,31 +72,46 @@ struct Download {
     options: GetOptions,
     left: Range<u64>,
     body: BoxStream<'static, Result<Bytes>>,
-    /// What the current request delivered.
+    retry_timeout: Duration,
+    /// When the current request started, how much of the time since then was spent on it and not by the
+    /// reader, and what it delivered.
+    requested: Instant,
+    waited: Duration,
     delivered: u64,
 }
 
 impl Download {
     async fn next(&mut self) -> Result<Option<Bytes>> {
         loop {
-            match self.body.next().await.transpose() {
+            let asked = Instant::now();
+            let next = self.body.next().await;
+            self.waited += asked.elapsed();
+            match next.transpose() {
                 Ok(Some(bytes)) => {
                     self.left.start += bytes.len() as u64;
                     self.delivered += bytes.len() as u64;
                     return Ok(Some(bytes));
                 }
-                Err(_) if self.delivered >= MIN_PROGRESS && !self.left.is_empty() => {
+                Err(_) if self.can_continue() => {
+                    self.requested = Instant::now();
                     let options = GetOptions {
                         range: Some(GetRange::Bounded(self.left.clone())),
                         ..self.options.clone()
                     };
                     let rest = self.store.get_opts(&self.location, options).await?;
                     self.body = rest.into_stream();
+                    self.waited = self.requested.elapsed();
                     self.delivered = 0;
                 }
                 end => return end,
             }
         }
+    }
+
+    fn can_continue(&self) -> bool {
+        let reader_used_up_the_retries =
+            self.requested.elapsed() > self.retry_timeout && self.waited <= self.retry_timeout;
+        !self.left.is_empty() && (self.delivered >= MIN_PROGRESS || reader_used_up_the_retries)
     }
 }
 
@@ -176,6 +200,7 @@ mod tests {
         }
     }
 
+    const RETRY_TIMEOUT: Duration = Duration::from_secs(180);
     const PROGRESS: usize = 8 * 1024 * 1024;
     const _: () = assert!(PROGRESS as u64 == MIN_PROGRESS);
 
@@ -197,7 +222,7 @@ mod tests {
 
     fn resuming(store: &Arc<LosesConnections>) -> Arc<dyn ObjectStore> {
         let store: Arc<dyn ObjectStore> = Arc::<LosesConnections>::clone(store);
-        crate::handle::read_only_store(store, true)
+        crate::handle::read_only_store(store, Some(RETRY_TIMEOUT))
     }
 
     #[tokio::test]
@@ -223,6 +248,20 @@ mod tests {
         let error = download.bytes().await.unwrap_err();
         assert!(error.to_string().contains("connection lost"), "{error}");
         assert_eq!(store.requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_pauses_does_not_use_up_the_retries() {
+        let (store, location) = store(PROGRESS / 2).await;
+        let read = resuming(&store);
+
+        let mut body = read.get(&location).await.unwrap().into_stream();
+        let mut whole = Vec::new();
+        while let Some(bytes) = body.next().await {
+            whole.extend(bytes.unwrap());
+            tokio::time::sleep(RETRY_TIMEOUT * 2).await;
+        }
+        assert!(whole == object());
     }
 
     #[tokio::test]

@@ -508,7 +508,9 @@ impl StorageSession {
                 let object_store = CachedObjectStore {
                     read_only: crate::handle::read_only_store(
                         Arc::clone(&writable),
-                        retry.is_some_and(|retry| retry.max_retries > 0),
+                        retry
+                            .filter(|retry| retry.max_retries > 0)
+                            .map(|retry| retry.retry_timeout),
                     ),
                     writable,
                 };

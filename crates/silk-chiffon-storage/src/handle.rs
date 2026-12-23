@@ -1,6 +1,6 @@
 //! Directional access to one canonical storage location.
 
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -140,11 +140,11 @@ impl InputHandle {
 
 pub(crate) fn read_only_store(
     inner: Arc<dyn ObjectStore>,
-    resumes_downloads: bool,
+    retry_timeout: Option<Duration>,
 ) -> Arc<dyn ObjectStore> {
     Arc::new(ReadOnlyObjectStore {
         inner,
-        resumes_downloads,
+        retry_timeout,
     })
 }
 
@@ -259,7 +259,8 @@ impl fmt::Debug for PreparedOutputTarget {
 #[derive(Debug)]
 struct ReadOnlyObjectStore {
     inner: Arc<dyn ObjectStore>,
-    resumes_downloads: bool,
+    /// How long `inner` retries a request. Downloads continue after that. `None` if it retries nothing.
+    retry_timeout: Option<Duration>,
 }
 
 impl fmt::Display for ReadOnlyObjectStore {
@@ -297,10 +298,9 @@ impl ObjectStore for ReadOnlyObjectStore {
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> StoreResult<GetResult> {
-        if self.resumes_downloads {
-            get_resuming(&self.inner, location, options).await
-        } else {
-            self.inner.get_opts(location, options).await
+        match self.retry_timeout {
+            Some(limit) => get_resuming(&self.inner, location, options, limit).await,
+            None => self.inner.get_opts(location, options).await,
         }
     }
 
@@ -309,7 +309,7 @@ impl ObjectStore for ReadOnlyObjectStore {
         location: &ObjectPath,
         ranges: &[std::ops::Range<u64>],
     ) -> StoreResult<Vec<bytes::Bytes>> {
-        if !self.resumes_downloads {
+        if self.retry_timeout.is_none() {
             return self.inner.get_ranges(location, ranges).await;
         }
         // as object_store does for a cloud store, but each request goes through `get_opts` above

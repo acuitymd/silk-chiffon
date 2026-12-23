@@ -48,20 +48,27 @@ impl HttpConnector for StorageConnector {
 struct StorageHttpClient {
     client: reqwest::Client,
     unresponsive_limit: Duration,
+    /// The same limit for the body of a response, which `AWS_READ_TIMEOUT` and `GOOGLE_READ_TIMEOUT` can
+    /// make shorter.
+    download_limit: Duration,
 }
 
 impl StorageHttpClient {
     fn new(options: &ClientOptions) -> anyhow::Result<Self> {
+        let unresponsive_limit =
+            duration(options, ClientConfigKey::Timeout)?.unwrap_or(Duration::MAX);
+        let read_timeout = duration(options, ClientConfigKey::ReadTimeout)?;
         Ok(Self {
             client: build_client(options)?,
-            unresponsive_limit: duration(options, ClientConfigKey::Timeout)?
-                .unwrap_or(Duration::MAX),
+            unresponsive_limit,
+            download_limit: read_timeout
+                .map_or(unresponsive_limit, |it| it.min(unresponsive_limit)),
         })
     }
 }
 
 /// Applies the settings that `object_store` reads from the environment, such as `GOOGLE_PROXY_URL` and
-/// `AWS_ALLOW_HTTP`, except the two time limits that this client replaces.
+/// `AWS_ALLOW_HTTP`, except the two time limits that [`StorageHttpClient`] applies itself.
 fn build_client(options: &ClientOptions) -> anyhow::Result<reqwest::Client> {
     use ClientConfigKey as Key;
 
@@ -69,6 +76,12 @@ fn build_client(options: &ClientOptions) -> anyhow::Result<reqwest::Client> {
         .https_only(!flag(options, Key::AllowHttp)?)
         .danger_accept_invalid_certs(flag(options, Key::AllowInvalidCertificates)?)
         .http2_keep_alive_while_idle(flag(options, Key::Http2KeepAliveWhileIdle)?)
+        // another crate can turn these on for every client, and then `Content-Length` and byte ranges do
+        // not match what the reader gets
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
         .user_agent(
             options
                 .get_config_value(&Key::UserAgent)
@@ -190,7 +203,7 @@ impl HttpService for StorageHttpClient {
             parts,
             HttpResponseBody::new(ResponseBody {
                 inner: body,
-                limit,
+                limit: self.download_limit,
                 waiting: None,
             }),
         ))
@@ -415,6 +428,14 @@ mod tests {
 
         let error = response.into_body().bytes().await.unwrap_err();
         assert_eq!(error.kind(), HttpErrorKind::Timeout);
+    }
+
+    #[test]
+    fn a_read_timeout_from_the_environment_limits_downloads() {
+        let options = ClientOptions::new().with_config(ClientConfigKey::ReadTimeout, "1s");
+        let client = StorageHttpClient::new(&options).unwrap();
+        assert_eq!(client.download_limit, Duration::from_secs(1));
+        assert_eq!(client.unresponsive_limit, Duration::from_secs(30));
     }
 
     #[tokio::test]

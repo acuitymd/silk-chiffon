@@ -191,9 +191,10 @@ async fn lock_relations(
     loop {
         let limited = match lock_limit {
             Some(limit) => {
-                // a limit from the user, the role, or the server stays
-                let sql = "SELECT set_config('lock_timeout', $1, true)
-                    WHERE current_setting('lock_timeout') = '0'";
+                // a limit from the role or the server stays, and so does any value from the URL, where 0
+                // means to wait forever
+                let sql = "SELECT set_config(name, $1, true) FROM pg_settings
+                    WHERE name = 'lock_timeout' AND setting = '0' AND source <> 'client'";
                 let limit = format!("{}ms", limit.as_millis());
                 session.client.query_opt(sql, &[&limit]).await?.is_some()
             }
@@ -803,6 +804,28 @@ mod tests {
         describe(&third, &reference.source, limit).await.unwrap();
         let row = third.client.query_one("SHOW lock_timeout", &[]).await;
         assert_eq!(row.unwrap().get::<_, &str>(0), "0");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_lock_timeout_of_0_in_the_url_waits_for_the_lock() {
+        let admin = create_schema("waits_forever").await;
+        for sql in ["CREATE TABLE orders (id int)", "BEGIN; LOCK orders"] {
+            admin.batch_execute(sql).await.unwrap();
+        }
+        let path = "/waits_forever/orders?options=-c%20lock_timeout%3D0";
+        let reference = reference("postgres", "127.0.0.1", path, None);
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
+            .await
+            .unwrap();
+        let limit = Duration::from_millis(200);
+        let describe = describe(&session, &reference.source, Some(limit));
+        let unlock = async {
+            sleep(limit * 3).await;
+            admin.batch_execute("COMMIT").await.unwrap();
+        };
+        let (described, ()) = tokio::join!(describe, unlock);
+        described.unwrap();
     }
 
     /// Describes `orders` as a table and as a query while another transaction runs `change`, which

@@ -10,7 +10,10 @@ use std::{
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use thiserror::Error;
-use tokio::{sync::Notify, time::sleep};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep},
+};
 
 /// How much of an upload the transport takes at a time. Large messages and parts would otherwise show
 /// no progress on a slow network.
@@ -35,13 +38,19 @@ impl UploadProgress {
     }
 
     /// Waits for `operation`, unless the upload makes no progress for as long as `limit`.
+    ///
+    /// The transport and the system can hold several MiB that the server did not get yet, and nothing
+    /// reports when they send it. On a slow network that can take longer than `limit`. How long the upload
+    /// took so far shows how slow the network is, so the wait can be up to twice as long as that.
     pub(crate) async fn wait<T>(
         &self,
         limit: Duration,
         operation: impl Future<Output = T>,
     ) -> Result<T, Unresponsive> {
+        let started = Instant::now();
         let mut operation = pin!(operation);
         loop {
+            let limit = limit.max(started.elapsed() * 2);
             tokio::select! {
                 biased;
                 output = &mut operation => return Ok(output),
@@ -94,5 +103,39 @@ impl<B: Body<Data = Bytes> + Unpin> Body for UploadBody<B> {
             hint.set_upper(upper + rest);
         }
         hint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use http_body_util::{BodyExt, Full};
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// Uploads four frames in 80 seconds, and then waits for `answer`.
+    async fn slow_upload(answer: impl Future<Output = ()>) -> Result<(), Unresponsive> {
+        let progress = UploadProgress::default();
+        let mut body = progress.track(Full::new(Bytes::from(vec![0; 4 * FRAME_BYTES])));
+        let upload = async {
+            while body.frame().await.is_some() {
+                sleep(Duration::from_secs(20)).await;
+            }
+            answer.await;
+        };
+        progress.wait(LIMIT, upload).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_slow_upload_can_stay_in_the_buffers_for_longer_than_the_limit() {
+        slow_upload(async { sleep(LIMIT * 2).await }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_upload_does_not_wait_forever() {
+        slow_upload(pending()).await.unwrap_err();
     }
 }
