@@ -278,4 +278,84 @@ mod tests {
             "{error}"
         );
     }
+
+    /// Serves `object()` to two requests. The first connection is lost after `PROGRESS` bytes, and the
+    /// second request gets `rest` as its response and then loses its connection.
+    #[cfg(feature = "s3")]
+    async fn download_with_rest(status: &str, content_range: &str, rest: Bytes) -> Result<Bytes> {
+        use object_store::{RetryConfig, aws::AmazonS3Builder};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let left = object().len() - PROGRESS;
+        let responses = [
+            (
+                format!("200 OK\r\nContent-Length: {}", object().len()),
+                object().slice(..PROGRESS),
+            ),
+            (
+                format!("{status}\r\nContent-Length: {left}\r\nContent-Range: {content_range}"),
+                rest,
+            ),
+        ];
+        let server = tokio::spawn(async move {
+            for (head, body) in responses {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(connection.read_u8().await.unwrap());
+                }
+                let head = format!(
+                    "HTTP/1.1 {head}\r\nETag: \"one\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n"
+                );
+                connection.write_all(head.as_bytes()).await.unwrap();
+                // a client that rejects the response closes the connection
+                let _ = connection.write_all(&body).await;
+            }
+        });
+
+        let store = AmazonS3Builder::new()
+            .with_http_connector(crate::http_client::StorageConnector)
+            .with_endpoint(endpoint)
+            .with_bucket_name("bucket")
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            // only a request that has no retries left loses its connection to this module
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            })
+            .build()
+            .unwrap();
+        let read = crate::handle::read_only_store(Arc::new(store), Some(RETRY_TIMEOUT));
+        let whole = read.get(&Path::from("object")).await?.bytes().await;
+        server.await.unwrap();
+        whole
+    }
+
+    #[cfg(feature = "s3")]
+    #[tokio::test]
+    async fn a_download_continues_only_with_exactly_the_bytes_that_are_left() {
+        let last = object().len() - 1;
+        let size = object().len();
+        let range = format!("bytes {PROGRESS}-{last}/{size}");
+        let left = object().slice(PROGRESS..);
+
+        let whole = download_with_rest("206 Partial Content", &range, left.clone()).await;
+        assert!(whole.unwrap() == object());
+
+        let from_the_start = format!("bytes 0-{}/{size}", left.len() - 1);
+        for (status, content_range, rest) in [
+            ("200 OK", range.as_str(), object()),
+            ("206 Partial Content", &from_the_start, object()),
+            ("206 Partial Content", &range, left.slice(..left.len() - 1)),
+        ] {
+            let result = download_with_rest(status, content_range, rest).await;
+            assert!(result.is_err(), "{status}, {content_range}");
+        }
+    }
 }
