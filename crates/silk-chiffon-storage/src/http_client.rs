@@ -30,6 +30,9 @@ use tokio::time::{Sleep, sleep};
 
 use crate::progress::{Unresponsive, UploadProgress};
 
+/// Small, so that an upload on a slow network shows progress well within the default limit of 30 seconds.
+const PIECE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Default)]
 pub(crate) struct StorageConnector;
 
@@ -192,7 +195,7 @@ impl HttpService for StorageHttpClient {
         *request.headers_mut() = parts.headers;
         let progress = UploadProgress::default();
         if body.content_length() > 0 {
-            *request.body_mut() = Some(reqwest::Body::wrap(progress.track(body)));
+            *request.body_mut() = Some(reqwest::Body::wrap(progress.track(body, PIECE_BYTES)));
         }
         let response = progress
             .wait(limit, self.client.execute(request))

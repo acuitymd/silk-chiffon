@@ -15,10 +15,6 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-/// How much of an upload the transport takes at a time. Large messages and parts would otherwise show
-/// no progress on a slow network.
-const FRAME_BYTES: usize = 64 * 1024;
-
 #[derive(Debug, Error)]
 #[error("the server did not respond for {0:?}")]
 pub(crate) struct Unresponsive(pub(crate) Duration);
@@ -28,10 +24,12 @@ pub(crate) struct Unresponsive(pub(crate) Duration);
 pub(crate) struct UploadProgress(Arc<Notify>);
 
 impl UploadProgress {
-    /// Reports each piece of `body` that the transport takes.
-    pub(crate) fn track<B>(&self, body: B) -> UploadBody<B> {
+    /// Reports each piece of `body` that the transport takes. No piece is larger than `piece_bytes`,
+    /// because a large message or part would otherwise show no progress on a slow network.
+    pub(crate) fn track<B>(&self, body: B, piece_bytes: usize) -> UploadBody<B> {
         UploadBody {
             body,
+            piece_bytes,
             rest: Bytes::new(),
             progress: self.clone(),
         }
@@ -63,6 +61,7 @@ impl UploadProgress {
 
 pub(crate) struct UploadBody<B> {
     body: B,
+    piece_bytes: usize,
     /// What the transport did not take yet of the last frame of `body`.
     rest: Bytes,
     progress: UploadProgress,
@@ -86,7 +85,7 @@ impl<B: Body<Data = Bytes> + Unpin> Body for UploadBody<B> {
             }
         }
         self.progress.0.notify_one();
-        let length = self.rest.len().min(FRAME_BYTES);
+        let length = self.rest.len().min(self.piece_bytes);
         Poll::Ready(Some(Ok(Frame::data(self.rest.split_to(length)))))
     }
 
@@ -116,10 +115,10 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(30);
 
-    /// Uploads four frames in 80 seconds, and then waits for `answer`.
+    /// Uploads four pieces in 80 seconds, and then waits for `answer`.
     async fn slow_upload(answer: impl Future<Output = ()>) -> Result<(), Unresponsive> {
         let progress = UploadProgress::default();
-        let mut body = progress.track(Full::new(Bytes::from(vec![0; 4 * FRAME_BYTES])));
+        let mut body = progress.track(Full::new(Bytes::from_static(b"four")), 1);
         let upload = async {
             while body.frame().await.is_some() {
                 sleep(Duration::from_secs(20)).await;

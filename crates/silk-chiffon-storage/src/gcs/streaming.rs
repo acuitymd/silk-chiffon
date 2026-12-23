@@ -19,7 +19,7 @@ use googleapis_tonic_google_storage_v2::google::storage::v2::{
 use object_store::gcp::GcpCredentialProvider;
 use tokio::{
     sync::{Semaphore, oneshot},
-    time::sleep,
+    time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -43,6 +43,9 @@ const DEFAULT_UNRESPONSIVE_LIMIT: Duration = Duration::from_secs(3 * 60);
 /// GCS ends an upload that sends no message for about 6 minutes. TCP keepalives and HTTP/2 pings do
 /// not count.
 const EMPTY_MESSAGE_INTERVAL: Duration = Duration::from_secs(60);
+/// HTTP/2 can send only what the transport already took when GCS allows more. With a local server, pieces
+/// of 64 KiB made uploads 3 to 8% slower than whole messages. Pieces of this size were as fast.
+const PIECE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub(super) struct StreamingClient {
@@ -243,12 +246,12 @@ impl Service<http::Request<Body>> for TrackedChannel {
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         self.channel
-            .call(request.map(|body| Body::new(self.progress.track(body))))
+            .call(request.map(|body| Body::new(self.progress.track(body, PIECE_BYTES))))
     }
 }
 
 /// Sends `messages`, and returns an error once GCS took no more of one, or did not respond after the
-/// last one, for as long as `limit`.
+/// last one, for at least as long as `limit`.
 ///
 /// A limit on the whole RPC would also count the time to run the query and encode the file, and end a
 /// healthy upload.
@@ -261,8 +264,12 @@ async fn send_until_unresponsive(
     let unresponsive =
         |_| anyhow!("GCS did not respond within the --gcs-request-timeout of {limit:?}");
     let mut messages = pin!(messages);
+    let mut slowest = Duration::ZERO;
     while let Some(message) = messages.next().await {
-        match progress.wait(limit, sender.send(message)).await {
+        let started = Instant::now();
+        let sent = progress.wait(limit, sender.send(message)).await;
+        slowest = slowest.max(started.elapsed());
+        match sent {
             Ok(Ok(())) => {}
             // the RPC ended, and its result says why
             Ok(Err(_)) => break,
@@ -270,7 +277,14 @@ async fn send_until_unresponsive(
         }
     }
     drop(sender);
-    match progress.wait(limit, pending::<Infallible>()).await {
+    // The transport and the system can hold several messages that GCS did not get yet, and nothing reports
+    // when they send them. The slowest message shows how slow the network is. The whole upload does not,
+    // because it includes the query.
+    let limit_for_answer = limit.max(slowest * 4);
+    match progress
+        .wait(limit_for_answer, pending::<Infallible>())
+        .await
+    {
         Err(error) => unresponsive(error),
     }
 }
@@ -483,15 +497,38 @@ mod tests {
     #[tokio::test]
     async fn one_message_can_take_longer_than_the_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = client(&listener, Some(LIMIT));
-        tokio::spawn(serve(listener, Duration::from_millis(10)));
+        let limit = LIMIT * 2;
+        let client = client(&listener, Some(limit));
+        tokio::spawn(serve(listener, Duration::from_millis(6)));
         let started = std::time::Instant::now();
         let chunks = vec![Bytes::from(vec![0; MAX_WRITE_CHUNK_BYTES]); 2];
         upload(client, chunks, Duration::ZERO)
             .await
             .unwrap()
             .unwrap();
-        assert!(started.elapsed() > LIMIT * 4, "{:?}", started.elapsed());
+        assert!(started.elapsed() > limit * 2, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_slow_upload_can_stay_in_the_buffers_for_longer_than_the_timeout() {
+        let limit = Duration::from_secs(30);
+        let progress = UploadProgress::default();
+        let (sender, mut messages) = mpsc::channel(0);
+        let transport = async {
+            messages.next().await.unwrap();
+            let mut pieces = progress.track(Full::new(Bytes::from_static(b"four")), 1);
+            while pieces.frame().await.is_some() {
+                sleep(Duration::from_secs(20)).await;
+            }
+            // the message that ends the upload is small
+            messages.next().await.unwrap();
+            sleep(limit * 2).await;
+        };
+        let two = futures::stream::iter(vec![WriteObjectRequest::default(); 2]);
+        tokio::select! {
+            () = transport => {}
+            error = send_until_unresponsive(two, sender, &progress, limit) => panic!("{error}"),
+        }
     }
 
     #[tokio::test]
