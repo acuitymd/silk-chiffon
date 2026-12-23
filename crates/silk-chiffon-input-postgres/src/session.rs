@@ -455,6 +455,19 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_refused_connection_never_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = format!("host=127.0.0.1 port={port} user=reader");
+        let error = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+            .await
+            .err()
+            .unwrap();
+        assert!(never_connected(&error), "{error}");
+    }
+
     // these need a `localhost` with two addresses, as on macOS, to test more than one attempt
 
     #[tokio::test]
