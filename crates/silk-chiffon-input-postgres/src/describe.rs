@@ -1,12 +1,13 @@
 //! The Arrow schema of a table or query, and the catalog facts that decide how to read it.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use postgres_protocol::escape::escape_identifier;
 use tokio_postgres::{
     Column,
+    error::SqlState,
     types::{Kind, Type},
 };
 
@@ -154,12 +155,19 @@ pub(crate) struct Relation {
 ///
 /// This can replace the session's transaction. The last one keeps a lock on the source's tables and
 /// partitions, so nobody can truncate them or change their columns until the session is dropped.
-pub(crate) async fn describe(session: &Session, source: &Source) -> Result<DescribedSource> {
+///
+/// `lock_limit` limits the wait for that lock. It is for a command that already has a lock on another
+/// source.
+pub(crate) async fn describe(
+    session: &Session,
+    source: &Source,
+    lock_limit: Option<Duration>,
+) -> Result<DescribedSource> {
     match source {
-        Source::Table { schema, table } => describe_table(session, schema, table)
+        Source::Table { schema, table } => describe_table(session, schema, table, lock_limit)
             .await
             .context("cannot describe the Postgres table"),
-        Source::Query(query) => describe_query(session, query)
+        Source::Query(query) => describe_query(session, query, lock_limit)
             .await
             .context("cannot describe the result of --postgres-query"),
     }
@@ -171,11 +179,42 @@ pub(crate) async fn describe(session: &Session, source: &Source) -> Result<Descr
 /// Postgres takes the snapshot before it waits for a lock. It then reads the rows of the snapshot
 /// with the current definition of the table. If the lock belonged to a transaction that truncated
 /// the table and filled it again, there are no such rows, and the result is empty without an error.
-async fn lock_relations(session: &Session, select: &str) -> Result<()> {
+///
+/// A session that waits to change this source, for example with `TRUNCATE`, blocks this one. If it also waits
+/// for a lock that this command has through another source, both would wait forever. Postgres cannot see
+/// that, because the other source's session waits for this command and not for a lock.
+async fn lock_relations(
+    session: &Session,
+    select: &str,
+    lock_limit: Option<Duration>,
+) -> Result<()> {
     loop {
+        let limited = match lock_limit {
+            Some(limit) => {
+                // a limit from the role or the server stays, and so does any value from the URL, where 0
+                // means to wait forever
+                let sql = "SELECT set_config(name, $1, true) FROM pg_settings
+                    WHERE name = 'lock_timeout' AND setting = '0' AND source <> 'client'";
+                let limit = format!("{}ms", limit.as_millis());
+                session.client.query_opt(sql, &[&limit]).await?.is_some()
+            }
+            None => false,
+        };
         // preparing the statement would not lock partitions, which only the planner looks up
         let explain = format!("EXPLAIN {select}");
-        session.client.execute_typed(&explain, &[]).await?;
+        let locked = session.client.execute_typed(&explain, &[]).await;
+        if let (Some(limit), Err(error)) = (lock_limit.filter(|_| limited), &locked)
+            && error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE)
+        {
+            return Err(anyhow!(
+                "another session changes this source or waits to change it, for example with TRUNCATE or ALTER TABLE, and was not done after {limit:?}. That session can be waiting for another --from of this command, so the command does not wait longer; run it again after that change"
+            ));
+        }
+        locked?;
+        if limited {
+            let reset = "SET LOCAL lock_timeout TO DEFAULT";
+            session.client.batch_execute(reset).await?;
+        }
         let row = session
             .client
             .query_one(CHANGED_SINCE_SNAPSHOT_SQL, &[])
@@ -188,10 +227,15 @@ async fn lock_relations(session: &Session, select: &str) -> Result<()> {
     }
 }
 
-async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<DescribedSource> {
+async fn describe_table(
+    session: &Session,
+    schema: &str,
+    table: &str,
+    lock_limit: Option<Duration>,
+) -> Result<DescribedSource> {
     let name = format!("{}.{}", escape_identifier(schema), escape_identifier(table));
     // without columns, this works for a role that can select only some of them
-    lock_relations(session, &format!("SELECT FROM {name}")).await?;
+    lock_relations(session, &format!("SELECT FROM {name}"), lock_limit).await?;
     let client = &session.client;
     let statement = client.prepare(&format!("SELECT * FROM {name}")).await?;
     let row = client.query_one(RELATION_SQL, &[&name]).await?;
@@ -227,8 +271,12 @@ async fn describe_table(session: &Session, schema: &str, table: &str) -> Result<
     })
 }
 
-async fn describe_query(session: &Session, query: &str) -> Result<DescribedSource> {
-    lock_relations(session, query).await?;
+async fn describe_query(
+    session: &Session,
+    query: &str,
+    lock_limit: Option<Duration>,
+) -> Result<DescribedSource> {
+    lock_relations(session, query, lock_limit).await?;
     // the server accepts one complete statement here, so the query cannot end a COPY (...) early
     let statement = session.client.prepare(query).await?;
     let mut names = HashSet::new();
@@ -339,7 +387,7 @@ mod tests {
         let path = format!("/{schema}/{table}");
         let reference = reference("postgres", "127.0.0.1", &path, None);
         let session = Session::open(&reference, Some(PASSWORD), false, uncounted()).await?;
-        describe(&session, &reference.source).await
+        describe(&session, &reference.source, None).await
     }
 
     async fn open_session() -> Session {
@@ -352,7 +400,7 @@ mod tests {
     async fn describe_query(query: &str) -> Result<DescribedSource> {
         let reference = reference("postgres", "127.0.0.1", "", Some(query));
         let session = Session::open(&reference, Some(PASSWORD), false, uncounted()).await?;
-        describe(&session, &reference.source).await
+        describe(&session, &reference.source, None).await
     }
 
     #[tokio::test]
@@ -490,7 +538,7 @@ mod tests {
             let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
                 .await
                 .unwrap();
-            let described = describe(&session, &reference.source).await.unwrap();
+            let described = describe(&session, &reference.source, None).await.unwrap();
             let relation = described.relation.unwrap();
             assert_eq!(relation.kind, kind, "{table}");
             assert_eq!(relation.can_select_table, can_select_table, "{table}");
@@ -564,7 +612,7 @@ mod tests {
     }
 
     async fn describe_again(session: &Session, query: &str) -> Result<DescribedSource> {
-        describe(session, &Source::Query(query.to_owned())).await
+        describe(session, &Source::Query(query.to_owned()), None).await
     }
 
     /// Checks that a column with this value is an error that names the column and `type_name`, and that
@@ -706,7 +754,7 @@ mod tests {
         let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
             .await
             .unwrap();
-        describe(&session, &reference.source).await.unwrap();
+        describe(&session, &reference.source, None).await.unwrap();
 
         let alter = "SET lock_timeout = 200; ALTER TABLE orders ADD COLUMN note text";
         let error = admin.batch_execute(alter).await.unwrap_err();
@@ -715,6 +763,69 @@ mod tests {
         drop(session);
         let alter = "SET lock_timeout = '30s'; ALTER TABLE orders ADD COLUMN note text";
         admin.batch_execute(alter).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_change_that_waits_for_another_source_of_the_command_is_an_error() {
+        let admin = create_schema("two_sources").await;
+        let sql = "CREATE TABLE orders (id int)";
+        admin.batch_execute(sql).await.unwrap();
+        let reference = reference("postgres", "127.0.0.1", "/two_sources/orders", None);
+        let open = async || {
+            Session::open(&reference, Some(PASSWORD), false, uncounted())
+                .await
+                .unwrap()
+        };
+        let first = open().await;
+        describe(&first, &reference.source, None).await.unwrap();
+
+        let second = open().await;
+        let limit = Some(Duration::from_millis(500));
+        let describe_second = async {
+            let waits = "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                AND relation = 'two_sources.orders'::regclass)";
+            while !(second.client.query_one(waits, &[]).await.unwrap()).get::<_, bool>(0) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            let described = describe(&second, &reference.source, limit).await;
+            drop(first);
+            described
+        };
+        let both = async { tokio::join!(admin.batch_execute("TRUNCATE orders"), describe_second) };
+        let (truncated, described) = timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the wait for the lock has a limit");
+        truncated.unwrap();
+        let error = format!("{:#}", described.err().unwrap());
+        assert!(error.contains("another --from"), "{error}");
+
+        let third = open().await;
+        describe(&third, &reference.source, limit).await.unwrap();
+        let row = third.client.query_one("SHOW lock_timeout", &[]).await;
+        assert_eq!(row.unwrap().get::<_, &str>(0), "0");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the server from `just test-postgres`"]
+    async fn a_lock_timeout_of_0_in_the_url_waits_for_the_lock() {
+        let admin = create_schema("waits_forever").await;
+        for sql in ["CREATE TABLE orders (id int)", "BEGIN; LOCK orders"] {
+            admin.batch_execute(sql).await.unwrap();
+        }
+        let path = "/waits_forever/orders?options=-c%20lock_timeout%3D0";
+        let reference = reference("postgres", "127.0.0.1", path, None);
+        let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
+            .await
+            .unwrap();
+        let limit = Duration::from_millis(200);
+        let describe = describe(&session, &reference.source, Some(limit));
+        let unlock = async {
+            sleep(limit * 3).await;
+            admin.batch_execute("COMMIT").await.unwrap();
+        };
+        let (described, ()) = tokio::join!(describe, unlock);
+        described.unwrap();
     }
 
     /// Describes `orders` as a table and as a query while another transaction runs `change`, which
@@ -759,7 +870,7 @@ mod tests {
             };
             let both = async {
                 tokio::try_join!(
-                    describe(&session, &reference.source),
+                    describe(&session, &reference.source, None),
                     commit_when_the_session_waits
                 )
             };
@@ -867,7 +978,7 @@ mod tests {
         let rows_before = session.client.query_one(count, &[]).await.unwrap();
         let insert = "INSERT INTO orders VALUES (1001, 1)";
         admin.batch_execute(insert).await.unwrap();
-        describe(&session, &reference.source).await.unwrap();
+        describe(&session, &reference.source, None).await.unwrap();
 
         // a new transaction would see the new row
         let rows_after = session.client.query_one(count, &[]).await.unwrap();
@@ -903,14 +1014,17 @@ mod tests {
             let session = Session::open(&reference, Some(PASSWORD), false, uncounted())
                 .await
                 .unwrap();
-            let error = describe(&session, &reference.source).await.err().unwrap();
+            let error = describe(&session, &reference.source, None)
+                .await
+                .err()
+                .unwrap();
             let error = format!("{error:#}");
             assert!(error.contains("row-level security policy"), "{error}");
 
             let session = Session::open(&reference, Some(PASSWORD), true, uncounted())
                 .await
                 .unwrap();
-            describe(&session, &reference.source).await.unwrap();
+            describe(&session, &reference.source, None).await.unwrap();
             let sql = "SELECT count(*) FROM policies.orders";
             let row = session.client.query_one(sql, &[]).await.unwrap();
             assert_eq!(row.get::<_, i64>(0), 3);

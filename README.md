@@ -63,6 +63,10 @@ Credentials come from the cloud provider's standard discovery chain. GCS uses Ap
 
 GCS adds `--gcs-endpoint`, `--gcs-anonymous`, and `--gcs-request-timeout`. S3 adds `--s3-region`, `--s3-endpoint`, `--s3-addressing-style`, `--s3-anonymous`, and `--s3-request-timeout`. Both providers use the shared `--storage-*` retry settings and `--object-store-*` upload settings in the [command reference](docs/CLI.md). Anonymous mode disables credential discovery and signing. It does not grant write permission.
 
+`--gcs-request-timeout` and `--s3-request-timeout` limit how long the store can be unresponsive during a request: when it takes no more of an upload, sends no more of a download, or does not answer. The default is 30 seconds, or 3 minutes for a GCS streaming upload. A request that makes progress has no limit, however long it takes, and the time in which silk-chiffon is busy with something else does not count. A slow upload gets more time, also for the answer, because the system can hold data that it did not send yet: up to twice as long as the request took so far, or, for a GCS streaming upload, up to 4 times as long as its slowest message, which has at most 2 MiB.
+
+A request that fails is tried again, as the `--storage-*` settings allow, except for a GCS streaming upload. `--storage-retry-timeout`, 3 minutes by default, starts with the request, so a part of an upload that fails after that is not tried again. A download continues where it stopped, with a new `--storage-retry-timeout`, if it received at least 8 MiB or if that time passed only because silk-chiffon was busy with something else. With `--storage-max-retries 0`, nothing is tried again.
+
 For an S3-compatible endpoint, path-style addressing appends the bucket to the endpoint. With virtual-hosted addressing, the endpoint must already include the bucket name:
 
 ```bash
@@ -93,7 +97,13 @@ Provider creation performs a control-plane CreateReadSession call to obtain the 
 
 Each BigQuery stream is one demand-driven DataFusion partition. `--bqs-max-stream-count` overrides the target-partition request, although BigQuery may return fewer streams. Responses are decoded one at a time with DataFusion memory-pool accounting and a command-shared decode limit. `--bqs-max-response-bytes` changes the 256 MiB response safety limit. Native Arrow `lz4` or `zstd` and whole-response `lz4` modes are available but mutually exclusive; `--bqs-picos-timestamp-precision` controls Pico timestamp representation.
 
-ReadRows reconnects only to the same stream at the last batch offset accepted after strict decoding and memory admission. Lost or expired sessions, exhausted retries, schema drift, and invalid responses are terminal; Silk never replaces an execution session after output may have escaped. The defaults are a 60-second active-network idle timeout, a 24-hour stream retry window, 100-millisecond initial backoff, and 60-second maximum backoff. Downstream backpressure does not count as network idleness. See the generated [command reference](docs/CLI.md) for every `--bqs-*` setting.
+ReadRows reconnects only to the same stream at the last batch offset accepted after strict decoding and memory admission. Lost or expired sessions, exhausted retries, schema drift, and invalid responses are terminal; Silk never replaces an execution session after output may have escaped. See the generated [command reference](docs/CLI.md) for every `--bqs-*` setting.
+
+These limits apply to a stream:
+
+- `--bqs-read-idle-timeout`, 60 seconds by default, limits how long BigQuery can send nothing while Silk waits for it. Silk then reconnects. The time in which Silk is busy with something else does not count.
+- `--bqs-read-retry-window`, 24 hours by default, limits how long a stream can keep failing. It starts with the first failure after the last accepted rows. The backoff between retries starts at 100 milliseconds and grows to at most 60 seconds, unless BigQuery asks for more.
+- A BigQuery session expires, usually after 6 hours. Silk continues to read a stream that is open. It opens no stream later than 5 hours and 59 minutes after it asked for the session, and it stops reopening streams earlier than that, by the length of `--bqs-read-idle-timeout`.
 
 `--bqs-endpoint` is intended for controlled testing and drives both the REST server-clock probe and the Storage Read gRPC client. Plaintext overrides must be loopback addresses. Production defaults use Google's distinct REST and gRPC endpoints; `--bqs-universe-domain` derives both defaults for another Google Cloud universe and conflicts with an explicit endpoint.
 
@@ -391,10 +401,16 @@ The transaction can stay open until the command ends, which includes sorting and
 
 A read cannot resume. If the connection closes or the server cancels a statement, the command fails and has to run again. A failed command leaves no `--to` file. With `--to-many`, files that were completed before the failure can remain.
 
+silk-chiffon sets no limit on a query, because it cannot tell a slow one from one that is stuck. Without `connect_timeout`, it also sets no limit on how long a server that accepts a connection can take to answer. If the network or the server's machine is gone, the command fails after about two minutes. If a command reads several Postgres sources, each one after the first waits for at most 30 seconds for each lock when another session has its table locked, because that session can be waiting for a table that the command already reads. `lock_timeout` in `options` changes that limit, and `0` there turns it off. Without that option, a `lock_timeout` other than 0 that the server or the role sets applies instead of the 30 seconds.
+
 The timeouts of the server and the role apply:
 
 - `statement_timeout` limits each range of a split table. For a `--postgres-query` or a table that is not split, it limits the whole read.
+- `transaction_timeout`, in Postgres 17 and later, limits the time from when the command opens a source until it has read the last row of it. That includes the time in which the command does something else, such as read the other side of a join.
 - `idle_in_transaction_session_timeout` can close a connection that is not reading, for example while the other side of a join is read. A connection is also idle after each COPY, while silk-chiffon converts and writes the rows that Postgres has already sent, so a short timeout can end the read of a single table. The error then says that Postgres closed the connection after the COPY.
+- `tcp_user_timeout` can close a connection while silk-chiffon is busy and takes no rows from it.
+
+`statement_timeout` and `transaction_timeout` also count the time in which Postgres waits for silk-chiffon to take rows, for example while it writes to a slow store.
 
 Use `options` to change them for one command:
 
@@ -500,7 +516,7 @@ Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of the
 
 `--gcs-if-generation-match N` selects the streaming writer for a single `--to gs://...` destination and replaces the object only if its live generation is `N`. Use `0` to create only. A generation mismatch fails the write. A failed streaming upload must be restarted from the beginning.
 
-During a streaming upload, `--gcs-request-timeout` limits how long GCS can be unresponsive: when it does not take data that is ready to send, or does not confirm the finished object. The time spent waiting for the query or the encoder does not count, however long it is. Without the option, there is no limit on how long a streaming upload waits for GCS.
+During a streaming upload, `--gcs-request-timeout` limits how long GCS can be unresponsive: when it does not take data that is ready to send, or does not confirm the finished object. The time spent waiting for the query or the encoder does not count, however long it is. During that time, an empty message goes to GCS every minute, because GCS ends an upload that sends nothing for about 6 minutes. The default for a streaming upload is 3 minutes, because it cannot be tried again.
 
 ```bash
 silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \

@@ -115,7 +115,7 @@ pub(crate) struct BigQueryInputArgs {
     )]
     pub(crate) picos_timestamp_precision: PicosTimestampPrecision,
 
-    /// Reconnect when an active ReadRows network wait remains idle this long.
+    /// Reconnect when a ReadRows stream delivers no bytes for this long while a reader waits for it.
     #[arg(
         id = "bqs-read-idle-timeout",
         long = "bqs-read-idle-timeout",
@@ -126,7 +126,8 @@ pub(crate) struct BigQueryInputArgs {
     )]
     pub(crate) read_idle_timeout: Duration,
 
-    /// Limit cumulative retry time for one ReadRows stream.
+    /// Limit how long one ReadRows stream can keep failing, measured from the first failure after its last
+    /// accepted rows.
     #[arg(
         id = "bqs-read-retry-window",
         long = "bqs-read-retry-window",

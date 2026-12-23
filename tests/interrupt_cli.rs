@@ -37,6 +37,7 @@ fn start(input: &Path, output: &Path, ignore_sigint: bool, stderr: Stdio) -> Chi
         .arg(input)
         .args(["--query", QUERY, "--to"])
         .arg(output)
+        .env("RUST_BACKTRACE", "1")
         .stderr(stderr);
     command.spawn().unwrap()
 }
@@ -128,6 +129,8 @@ fn a_signal_removes_the_unfinished_output() {
             stderr.contains(&format!("interrupted by {name}")),
             "{stderr}"
         );
+        // it can take longer to format than the time that stderr gets before the process ends
+        assert!(!stderr.contains("Stack backtrace"), "{stderr}");
         let left: Vec<_> = fs::read_dir(outputs.path()).unwrap().collect();
         assert!(left.is_empty(), "{name}: {left:?}");
     }

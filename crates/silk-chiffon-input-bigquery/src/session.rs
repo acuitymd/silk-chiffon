@@ -444,6 +444,7 @@ impl ReadSessionClient {
         &self,
         spec: &ReadSessionSpec,
         attempt: u32,
+        deadline: Duration,
     ) -> Result<SessionLease, ReadSessionError> {
         let started = self.clock.elapsed();
         let session = self
@@ -451,6 +452,7 @@ impl ReadSessionClient {
             .create_read_session(
                 spec.create_request(),
                 RequestContext::new("storage.create-read-session", attempt),
+                deadline.saturating_sub(started),
             )
             .await
             .map_err(ReadSessionError::transport)?
@@ -475,7 +477,11 @@ impl ReadSessionClient {
         let mut previous_observation = self.clock.elapsed();
         let mut attempt = 1_u32;
         loop {
-            match self.create(spec, attempt).await {
+            // BigQuery can need minutes to plan a session, so each attempt can use all the time that is left
+            match self
+                .create(spec, attempt, budget.effective_deadline())
+                .await
+            {
                 Ok(lease) => return Ok(lease),
                 Err(error) => {
                     let decision = error.retry_decision();

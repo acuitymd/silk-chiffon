@@ -486,6 +486,7 @@ mod tests {
         execution_batch: Vec<u8>,
         creates: std::sync::Mutex<Vec<CreateReadSessionRequest>>,
         reads: std::sync::Mutex<Vec<ReadRowsRequest>>,
+        create_timeouts: std::sync::Mutex<Vec<Duration>>,
         create_attempts: AtomicUsize,
         discovery_attempts: AtomicUsize,
         execution_attempts: AtomicUsize,
@@ -509,6 +510,10 @@ mod tests {
             request: Request<CreateReadSessionRequest>,
         ) -> Result<Response<ReadSession>, Status> {
             assert!(request.metadata().contains_key("authorization"));
+            let timeout = request.metadata().get("grpc-timeout").unwrap();
+            let timeout = timeout.to_str().unwrap().strip_suffix('m').unwrap();
+            let timeout = Duration::from_millis(timeout.parse().unwrap());
+            self.create_timeouts.lock().unwrap().push(timeout);
             let request = request.into_inner();
             self.create_attempts.fetch_add(1, Ordering::SeqCst);
             let requested = request.read_session.as_ref().unwrap();
@@ -663,6 +668,7 @@ mod tests {
             execution_batch: encode_batch(&execution_batch, None),
             creates: std::sync::Mutex::new(Vec::new()),
             reads: std::sync::Mutex::new(Vec::new()),
+            create_timeouts: std::sync::Mutex::new(Vec::new()),
             create_attempts: AtomicUsize::new(0),
             discovery_attempts: AtomicUsize::new(0),
             execution_attempts: AtomicUsize::new(0),
@@ -768,6 +774,10 @@ mod tests {
         assert_eq!(rest_calls.load(Ordering::SeqCst), 2);
         assert_eq!(service.creates.lock().unwrap().len(), 2);
         assert_eq!(service.create_attempts.load(Ordering::SeqCst), 4);
+        for timeout in service.create_timeouts.lock().unwrap().iter() {
+            // what is left of ten minutes, also for a retry
+            assert!((500..=600).contains(&timeout.as_secs()), "{timeout:?}");
+        }
         assert_eq!(service.reads.lock().unwrap().len(), 2);
         assert_eq!(credentials.calls.load(Ordering::SeqCst), 9);
 

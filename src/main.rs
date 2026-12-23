@@ -25,7 +25,8 @@ fn main() -> ExitCode {
             .find_map(|cause| cause.downcast_ref::<Interrupted>())
     });
     if let Some(&interrupted) = interrupted {
-        // Give stderr a chance to drain without letting it prevent exit by signal.
+        // Give stderr a chance to drain without letting it prevent exit by signal. A backtrace can take
+        // longer than that to format, and the message would be lost.
         let (reported, done) = mpsc::channel();
         let _ = thread::Builder::new().spawn(move || {
             let _ = writeln!(io::stderr().lock(), "Error: {}", report(&error));
@@ -34,7 +35,7 @@ fn main() -> ExitCode {
         let _ = done.recv_timeout(Duration::from_millis(250));
         interrupted.raise();
     }
-    eprintln!("Error: {}", report(&error));
+    eprintln!("Error: {}{}", report(&error), backtrace(&error));
     ExitCode::FAILURE
 }
 
@@ -59,8 +60,8 @@ fn run() -> Result<()> {
     runtime.block_on(cli.command.execute())
 }
 
-/// Formats an error as anyhow's `Debug` does, without the causes whose message is already the end of
-/// the message before them.
+/// Formats an error as anyhow's `Debug` does, but without the backtrace, and without the causes whose
+/// message is already the end of the message before them.
 ///
 /// DataFusion's errors, the local object store's, and others write their source's message into their
 /// own and still return the source, so anyhow would print it again.
@@ -93,11 +94,16 @@ fn report(error: &anyhow::Error) -> String {
             .unwrap();
         }
     }
+    report
+}
+
+fn backtrace(error: &anyhow::Error) -> String {
     let backtrace = error.backtrace();
     if backtrace.status() == BacktraceStatus::Captured {
-        write!(report, "\n\nStack backtrace:\n{backtrace}").unwrap();
+        format!("\n\nStack backtrace:\n{backtrace}")
+    } else {
+        String::new()
     }
-    report
 }
 
 /// Raises the soft limit on open files to the hard limit, leaving it as it is
