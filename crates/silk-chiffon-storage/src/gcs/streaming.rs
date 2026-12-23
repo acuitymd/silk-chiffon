@@ -27,6 +27,7 @@ use crate::{
 };
 
 pub(crate) const MAX_WRITE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const KEEPALIVE: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(super) struct StreamingClient {
@@ -41,7 +42,13 @@ impl StreamingClient {
         credentials: Option<GcpCredentialProvider>,
         unresponsive_limit: Option<Duration>,
     ) -> Result<Self> {
-        let mut endpoint = Endpoint::from_shared(endpoint)?.http2_adaptive_window(true);
+        // the connection is idle while the query produces nothing, and some networks forget an idle
+        // connection, so send keepalives as often as the client for HTTP uploads does
+        let mut endpoint = Endpoint::from_shared(endpoint)?
+            .http2_adaptive_window(true)
+            .tcp_keepalive(Some(KEEPALIVE))
+            .tcp_keepalive_interval(Some(KEEPALIVE))
+            .tcp_keepalive_retries(Some(3));
         if endpoint.uri().scheme_str() == Some("https") {
             endpoint = endpoint.tls_config(ClientTlsConfig::new().with_webpki_roots())?;
         } else {
