@@ -236,18 +236,22 @@ where
         let attempt = config.connect(tls.clone());
         // the limit in `Config` covers only opening the socket; libpq's also covers TLS and
         // authentication, and starts again for each address
-        result = match reference.connect_timeout {
-            Some(limit) => match timeout(limit, attempt).await {
-                Ok(connected) => connected.map_err(Into::into),
-                Err(_) => Err(anyhow!("no answer within the connect_timeout of {limit:?}")),
-            },
-            None => attempt.await.map_err(Into::into),
+        let attempt = match reference.connect_timeout {
+            Some(limit) => timeout(limit, attempt)
+                .await
+                .map_err(|_| anyhow!("no answer within the connect_timeout of {limit:?}")),
+            None => Ok(attempt.await),
         };
         // like libpq, do not try another address after a server accepted the connection, because the
         // error of that address would replace the reason, such as a certificate that is not valid
-        match &result {
-            Err(error) if did_not_connect(error) => {}
-            _ => break,
+        let try_next = match &attempt {
+            Ok(Ok(_)) => false,
+            Ok(Err(error)) => never_connected(error),
+            Err(_out_of_time) => true,
+        };
+        result = attempt.and_then(|connected| connected.map_err(Into::into));
+        if !try_next {
+            break;
         }
     }
     let (client, connection) = result?;
@@ -260,13 +264,10 @@ where
     Ok((client, connection, server_encoding))
 }
 
-/// Returns whether an attempt failed to open a socket or reached the `connect_timeout`.
-fn did_not_connect(error: &anyhow::Error) -> bool {
-    match error.downcast_ref::<tokio_postgres::Error>() {
-        // tokio-postgres says which step failed only in these words
-        Some(error) => error.to_string() == "error connecting to server",
-        None => true,
-    }
+/// Returns whether an attempt failed before a server accepted the connection, which tokio-postgres
+/// says only in these words.
+fn never_connected(error: &tokio_postgres::Error) -> bool {
+    error.to_string() == "error connecting to server"
 }
 
 /// Returns the code of an error that the server sent.
