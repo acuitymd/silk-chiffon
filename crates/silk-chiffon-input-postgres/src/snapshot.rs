@@ -10,7 +10,7 @@ use tokio_postgres::error::SqlState;
 use crate::{
     limit::{ConnectionLimit, CountedConnection},
     reference::PostgresReference,
-    session::{Session, sql_state},
+    session::{NoAnswer, Session, sql_state},
     tasks::{TaskQueue, Tasks},
 };
 
@@ -156,6 +156,9 @@ impl SourceSnapshot {
 
 /// Returns whether a read can continue without the extra connection that failed with `error`.
 fn can_continue_without(error: &anyhow::Error) -> bool {
+    if error.is::<NoAnswer>() {
+        return true;
+    }
     let Some(error) = error
         .downcast_ref::<tokio_postgres::Error>()
         .and_then(tokio_postgres::Error::as_db_error)
@@ -201,6 +204,23 @@ mod tests {
         let length = stream.read_u32().await.unwrap();
         let mut body = vec![0; length as usize - 4];
         stream.read_exact(&mut body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_gets_no_answer_in_time_is_optional() {
+        // the system accepts the connection, and nothing reads from it
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("postgres://reader@127.0.0.1:{port}/sales?connect_timeout=1");
+        let reference =
+            PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+                .unwrap();
+        let session = Session::open(&reference, None, false, uncounted()).await;
+        let error = session
+            .err()
+            .unwrap()
+            .context("cannot open another connection");
+        assert!(can_continue_without(&error), "{error:#}");
     }
 
     #[tokio::test]

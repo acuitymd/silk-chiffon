@@ -1,8 +1,11 @@
 //! Connections to Postgres.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use postgres_rustls::MakeTlsConnector;
+use thiserror::Error;
 use tokio::{net::lookup_host, task::JoinHandle, time::timeout};
 use tokio_postgres::{
     Client, Config, NoTls, Socket,
@@ -28,6 +31,21 @@ const CHECK_CLIENT_SQL: &str = "
     FROM pg_catalog.pg_settings
     WHERE name = 'client_connection_check_interval' AND source = 'default'
 ";
+
+/// How long a TCP connection can be silent before the system checks whether the server is still there, how
+/// long it waits between checks, and how many it makes. The system's own default waits for two hours first.
+///
+/// The server's system answers the checks, so a query can still take as long as it needs.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 6;
+/// How long the server's system can leave what we sent unconfirmed. The checks do not run during that time.
+/// Only Linux has this setting. Its default can be about 15 minutes.
+const UNCONFIRMED_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Error)]
+#[error("no answer within the connect_timeout of {0:?}")]
+pub(crate) struct NoAnswer(Duration);
 
 /// A connection with an open read-only transaction.
 ///
@@ -206,6 +224,10 @@ where
         .port(reference.port)
         .user(&reference.user)
         .dbname(&reference.database)
+        .keepalives_idle(KEEPALIVE_IDLE)
+        .keepalives_interval(KEEPALIVE_INTERVAL)
+        .keepalives_retries(KEEPALIVE_RETRIES)
+        .tcp_user_timeout(UNCONFIRMED_LIMIT)
         .ssl_mode(match reference.tls.mode {
             TlsMode::Disable => SslMode::Disable,
             TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => SslMode::Require,
@@ -239,7 +261,7 @@ where
         let attempt = match reference.connect_timeout {
             Some(limit) => timeout(limit, attempt)
                 .await
-                .map_err(|_| anyhow!("no answer within the connect_timeout of {limit:?}")),
+                .map_err(|_| anyhow::Error::new(NoAnswer(limit))),
             None => Ok(attempt.await),
         };
         // like libpq, do not try another address after a server accepted the connection, because the

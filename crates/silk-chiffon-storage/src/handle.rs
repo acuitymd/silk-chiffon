@@ -5,13 +5,13 @@ use std::{fmt, path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
-    path::Path as ObjectPath,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, Result as StoreResult, coalesce_ranges, path::Path as ObjectPath,
 };
 use url::Url;
 
-use crate::{HashAlgorithms, StorageError, upload::ObjectUploadContext};
+use crate::{HashAlgorithms, StorageError, resume::get_resuming, upload::ObjectUploadContext};
 
 /// Shared storage state before its access direction is exposed publicly.
 #[derive(Clone)]
@@ -138,8 +138,14 @@ impl InputHandle {
     }
 }
 
-pub(crate) fn read_only_store(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-    Arc::new(ReadOnlyObjectStore { inner })
+pub(crate) fn read_only_store(
+    inner: Arc<dyn ObjectStore>,
+    resumes_downloads: bool,
+) -> Arc<dyn ObjectStore> {
+    Arc::new(ReadOnlyObjectStore {
+        inner,
+        resumes_downloads,
+    })
 }
 
 directional_accessors!(InputHandle);
@@ -253,6 +259,7 @@ impl fmt::Debug for PreparedOutputTarget {
 #[derive(Debug)]
 struct ReadOnlyObjectStore {
     inner: Arc<dyn ObjectStore>,
+    resumes_downloads: bool,
 }
 
 impl fmt::Display for ReadOnlyObjectStore {
@@ -290,7 +297,11 @@ impl ObjectStore for ReadOnlyObjectStore {
     }
 
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> StoreResult<GetResult> {
-        self.inner.get_opts(location, options).await
+        if self.resumes_downloads {
+            get_resuming(&self.inner, location, options).await
+        } else {
+            self.inner.get_opts(location, options).await
+        }
     }
 
     async fn get_ranges(
@@ -298,7 +309,16 @@ impl ObjectStore for ReadOnlyObjectStore {
         location: &ObjectPath,
         ranges: &[std::ops::Range<u64>],
     ) -> StoreResult<Vec<bytes::Bytes>> {
-        self.inner.get_ranges(location, ranges).await
+        if !self.resumes_downloads {
+            return self.inner.get_ranges(location, ranges).await;
+        }
+        // as object_store does for a cloud store, but each request goes through `get_opts` above
+        coalesce_ranges(
+            ranges,
+            |range| self.get_range(location, range),
+            OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await
     }
 
     fn delete_stream(

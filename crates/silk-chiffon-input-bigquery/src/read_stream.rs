@@ -30,7 +30,9 @@ use crate::{
     },
     session::StreamName,
     snapshot::MonotonicClock,
-    transport::{ReadRowsResponseStream, ReadRowsRpc, RequestContext, StorageTransportError},
+    transport::{
+        ReadRowsResponseStream, ReadRowsRpc, RequestContext, StorageTransportError, is_idle,
+    },
 };
 
 const READ_ROWS_OPERATION: &str = "storage.read-rows";
@@ -204,7 +206,7 @@ pub(crate) fn read_rows_stream(
         failure_streak: 0,
         accepted_progress_started: None,
         accepted_progress_rows: 0,
-        previous_observation: started,
+        failing_since: None,
         response_ordinal: 0,
         #[cfg(test)]
         terminal: false,
@@ -244,7 +246,8 @@ struct ReadRowsStreamState {
     failure_streak: u32,
     accepted_progress_started: Option<Duration>,
     accepted_progress_rows: u64,
-    previous_observation: Duration,
+    /// When the first failure after the last accepted row happened.
+    failing_since: Option<Duration>,
     response_ordinal: usize,
     #[cfg(test)]
     terminal: bool,
@@ -266,30 +269,22 @@ impl ReadRowsStreamState {
                 }
             }
 
-            let (timeout, session_limited) = self
-                .wait_timeout()
-                .map_err(|reason| self.read_error(reason))?;
-            let message = tokio::time::timeout(
-                timeout,
-                self.current.as_mut().expect("the stream was opened").next(),
-            )
-            .await;
-            let response = match message {
-                Ok(Some(Ok(response))) => response,
-                Ok(Some(Err(status))) => {
+            // The transport ends a stream that is idle for too long. A session that expires or a retry
+            // window says nothing about a stream that still delivers data.
+            let stream = self.current.as_mut().expect("the stream was opened");
+            let response = match stream.next().await {
+                Some(Ok(response)) => response,
+                Some(Err(status)) => {
                     self.current = None;
-                    self.retry_or_fail(AttemptFailure::Status(status)).await?;
+                    let failure = if is_idle(&status) {
+                        AttemptFailure::IdleTimeout
+                    } else {
+                        AttemptFailure::Status(status)
+                    };
+                    self.retry_or_fail(failure).await?;
                     continue;
                 }
-                Ok(None) => return Ok(None),
-                Err(_) if session_limited => {
-                    return Err(self.read_error(RetryReason::SessionExpired));
-                }
-                Err(_) => {
-                    self.current = None;
-                    self.retry_or_fail(AttemptFailure::IdleTimeout).await?;
-                    continue;
-                }
+                None => return Ok(None),
             };
             #[cfg(test)]
             self.transition(crate::fault::Phase::ReadResponse)
@@ -307,7 +302,12 @@ impl ReadRowsStreamState {
         #[cfg(test)]
         self.transition(crate::fault::Phase::ReadOpen)
             .map_err(AttemptFailure::Terminal)?;
-        let (timeout, session_limited) = self.wait_timeout().map_err(AttemptFailure::Terminal)?;
+        if self
+            .retry_budget
+            .is_session_expired(self.resources.clock.elapsed())
+        {
+            return Err(AttemptFailure::SessionExpired);
+        }
         self.metrics.rpc_attempts.add(1);
         let request = ReadRowsRequest {
             read_stream: self.stream_name.as_str().to_owned(),
@@ -320,14 +320,13 @@ impl ReadRowsStreamState {
             self.accepted_offset.get(),
         );
         match tokio::time::timeout(
-            timeout,
+            self.args.read_idle_timeout,
             self.resources.rpc.open(self.ordinal, request, context),
         )
         .await
         {
             Ok(Ok(stream)) => Ok(stream),
             Ok(Err(error)) => Err(AttemptFailure::Transport(error)),
-            Err(_) if session_limited => Err(AttemptFailure::SessionExpired),
             Err(_) => Err(AttemptFailure::IdleTimeout),
         }
     }
@@ -428,6 +427,7 @@ impl ReadRowsStreamState {
         self.accepted_offset.commit(next_offset);
         self.metrics.output_rows.add(row_count);
         if row_count > 0 {
+            self.failing_since = None;
             let now = self.resources.clock.elapsed();
             self.accepted_progress_started.get_or_insert(now);
             self.accepted_progress_rows = self
@@ -439,10 +439,18 @@ impl ReadRowsStreamState {
 
     async fn retry_or_fail(&mut self, failure: AttemptFailure) -> datafusion::common::Result<()> {
         let now = self.resources.clock.elapsed();
+        let failing_since = *self.failing_since.get_or_insert(now);
+        let budget = self.retry_budget.since(failing_since);
         let grpc_status = failure.grpc_status();
-        if now >= self.retry_budget.effective_deadline() {
-            return Err(self.read_error_with_grpc_status(self.deadline_reason(), grpc_status));
+        if now >= budget.effective_deadline() {
+            let reason = if budget.is_session_limited() {
+                RetryReason::SessionExpired
+            } else {
+                RetryReason::RetryBudgetExhausted
+            };
+            return Err(self.read_error_with_grpc_status(reason, grpc_status));
         }
+        #[cfg(test)]
         if let AttemptFailure::Terminal(reason) = failure {
             return Err(self.read_error(reason));
         }
@@ -475,14 +483,8 @@ impl ReadRowsStreamState {
         let retry_delay = decision
             .delay(backoff)
             .expect("only retry decisions reach delay planning");
-        let plan = self
-            .retry_budget
-            .plan_retry(
-                self.previous_observation,
-                now,
-                self.rpc_attempt,
-                retry_delay,
-            )
+        let plan = budget
+            .plan_retry(failing_since, now, self.rpc_attempt, retry_delay)
             .map_err(|_| {
                 self.read_error_with_grpc_status(RetryReason::RetryBudgetExhausted, grpc_status)
             })?;
@@ -494,32 +496,9 @@ impl ReadRowsStreamState {
             self.resources.sleeper.sleep(plan.delay()).await;
             self.metrics.retry_delay_time.add_duration(plan.delay());
         }
-        self.previous_observation = now;
         self.rpc_attempt = plan.attempt();
         self.current = None;
         Ok(())
-    }
-
-    fn wait_timeout(&self) -> Result<(Duration, bool), RetryReason> {
-        let now = self.resources.clock.elapsed();
-        let remaining = self
-            .retry_budget
-            .effective_deadline()
-            .checked_sub(now)
-            .ok_or_else(|| self.deadline_reason())?;
-        let session_limited = self.retry_budget.is_session_limited();
-        Ok((
-            remaining.min(self.args.read_idle_timeout),
-            remaining <= self.args.read_idle_timeout && session_limited,
-        ))
-    }
-
-    fn deadline_reason(&self) -> RetryReason {
-        if self.retry_budget.is_session_limited() {
-            RetryReason::SessionExpired
-        } else {
-            RetryReason::RetryBudgetExhausted
-        }
     }
 
     fn read_error(&self, reason: RetryReason) -> DataFusionError {
@@ -576,6 +555,7 @@ enum AttemptFailure {
     Status(tonic::Status),
     IdleTimeout,
     SessionExpired,
+    #[cfg(test)]
     Terminal(RetryReason),
 }
 
@@ -608,6 +588,7 @@ impl AttemptFailure {
             ) => classify_read_rows(ReadRowsFailure::LocalResource),
             Self::IdleTimeout => classify_read_rows(ReadRowsFailure::IdleTimeout),
             Self::SessionExpired => classify_read_rows(ReadRowsFailure::SessionExpired),
+            #[cfg(test)]
             Self::Terminal(reason) => {
                 RetryDecision::permanent(crate::retry::RetryScope::ReadRows, *reason)
             }
@@ -936,7 +917,8 @@ mod tests {
     impl Sleeper for TestSleeper {
         async fn sleep(&self, duration: Duration) {
             self.delays.lock().unwrap().push(duration);
-            self.clock.advance(duration);
+            // a real sleep is never exact, and the time after it is what ends a retry window
+            self.clock.advance(duration + Duration::from_nanos(1));
         }
     }
 
@@ -1607,25 +1589,75 @@ mod tests {
         assert_eq!(fixture.rpc.observations()[0].offset, 0);
     }
 
-    #[tokio::test]
-    async fn effective_deadline_reports_the_boundary_that_exhausted() {
-        let mut session_limited =
-            fixture(vec![OpenAction::Pending(Arc::new(AtomicBool::new(false)))]);
-        session_limited.partition.session_deadline = Duration::from_secs(61);
-        let mut stream = read_rows_stream(session_limited.partition).unwrap();
-        session_limited.clock.advance(Duration::from_secs(1));
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("reason=session-expired"));
-        assert!(stream.next().await.is_none());
+    const HOUR: Duration = Duration::from_secs(60 * 60);
 
-        let mut retry_limited =
-            fixture(vec![OpenAction::Pending(Arc::new(AtomicBool::new(false)))]);
-        retry_limited.partition.args.read_retry_window = Duration::from_secs(2);
-        retry_limited.partition.args.read_idle_timeout = Duration::from_secs(1);
-        let mut stream = read_rows_stream(retry_limited.partition).unwrap();
-        retry_limited.clock.advance(Duration::from_secs(2));
-        let error = stream.next().await.unwrap().unwrap_err();
+    /// A fixture whose streams each deliver one batch before `Unavailable`, except for the last.
+    fn failing_after_each_batch(streams: usize) -> Fixture {
+        let fixture = fixture(Vec::new());
+        let actions = (1..=streams).map(|stream| {
+            let mut responses = vec![Ok(fixture.response.clone())];
+            if stream < streams {
+                responses.push(Err(tonic::Status::unavailable("retry")));
+            }
+            OpenAction::Responses(responses)
+        });
+        fixture.rpc.actions.lock().unwrap().extend(actions);
+        fixture
+    }
+
+    #[tokio::test]
+    async fn a_healthy_stream_can_outlast_the_session_and_the_retry_window() {
+        let mut fixture = fixture(Vec::new());
+        let responses = vec![Ok(fixture.response.clone()), Ok(fixture.response.clone())];
+        (fixture.rpc.actions.lock().unwrap()).push_back(OpenAction::Responses(responses));
+        fixture.partition.args.read_retry_window = HOUR;
+        let mut batches = read_rows_stream(fixture.partition).unwrap();
+
+        batches.next().await.unwrap().unwrap();
+        fixture.clock.advance(HOUR * 7);
+        batches.next().await.unwrap().unwrap();
+        assert!(batches.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_expired_is_not_read_again() {
+        let failed = failing_after_each_batch(2);
+        let mut batches = read_rows_stream(failed.partition).unwrap();
+        batches.next().await.unwrap().unwrap();
+        failed.clock.advance(HOUR * 7);
+        let error = batches.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("reason=session-expired"));
+        assert_eq!(failed.rpc.observations().len(), 1);
+
+        let never_opened = fixture(Vec::new());
+        let mut batches = read_rows_stream(never_opened.partition).unwrap();
+        never_opened.clock.advance(HOUR * 7);
+        let error = batches.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("reason=session-expired"));
+        assert!(never_opened.rpc.observations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_retry_window_starts_with_the_first_failure_after_a_row() {
+        let mut progresses = failing_after_each_batch(3);
+        progresses.partition.args.read_retry_window = HOUR;
+        let mut batches = read_rows_stream(progresses.partition).unwrap();
+        for _ in 0..3 {
+            batches.next().await.unwrap().unwrap();
+            progresses.clock.advance(HOUR * 3 / 2);
+        }
+        assert!(batches.next().await.is_none());
+
+        let failures = (0..100).map(|_| OpenAction::Status(tonic::Status::unavailable("retry")));
+        let mut fails = fixture(failures.collect());
+        fails.partition.args.read_retry_window = Duration::from_secs(90);
+        fails.partition.args.read_retry_initial_backoff = Duration::from_secs(20);
+        fails.partition.args.read_retry_max_backoff = Duration::from_secs(20);
+        let mut batches = read_rows_stream(fails.partition).unwrap();
+        fails.clock.advance(HOUR);
+        let error = batches.next().await.unwrap().unwrap_err();
         assert!(error.to_string().contains("reason=retry-budget-exhausted"));
-        assert!(stream.next().await.is_none());
+        // the third retry would have less than the idle timeout of 60 s left
+        assert_eq!(fails.rpc.observations().len(), 3);
     }
 }

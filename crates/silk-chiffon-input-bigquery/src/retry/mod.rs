@@ -56,6 +56,7 @@ pub(crate) enum RetryScope {
 pub(crate) enum TransportEvidence {
     ChannelClosed,
     IncompleteMessage,
+    ConnectionLost,
 }
 
 impl TransportEvidence {
@@ -64,6 +65,7 @@ impl TransportEvidence {
         match self {
             Self::ChannelClosed => "tonic-0.14.6/hyper-1.x:is_closed",
             Self::IncompleteMessage => "tonic-0.14.6/hyper-1.x:is_incomplete_message",
+            Self::ConnectionLost => "tonic-0.14.6/hyper-1.x:other",
         }
     }
 
@@ -77,6 +79,9 @@ impl TransportEvidence {
                 if error.is_incomplete_message() {
                     return Some(Self::IncompleteMessage);
                 }
+                // A status that the server sent has no hyper error. tonic gives a lost connection or
+                // a reset stream one of several codes, such as `Unknown`.
+                return Some(Self::ConnectionLost);
             }
             source = error.source();
         }
@@ -206,6 +211,13 @@ fn classify_create_status(status: &Status) -> RetryDecision {
             );
         }
     };
+    if let Some(evidence) = TransportEvidence::from_status(status) {
+        return RetryDecision::retry(
+            RetryScope::CreateReadSession,
+            RetryReason::Transport(evidence),
+            None,
+        );
+    }
     match status.code() {
         Code::DeadlineExceeded => RetryDecision::retry(
             RetryScope::CreateReadSession,

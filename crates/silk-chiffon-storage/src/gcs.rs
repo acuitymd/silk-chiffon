@@ -18,10 +18,7 @@ use http::{HeaderName, HeaderValue, Method};
 use http_body_util::BodyExt;
 use object_store::{
     ClientConfigKey, ClientOptions, ObjectStore, PutPayload, StaticCredentialProvider,
-    client::{
-        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
-        ReqwestConnector,
-    },
+    client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService},
     gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey},
 };
 use url::Url;
@@ -30,6 +27,7 @@ use crate::{
     GcsWriteCondition, OutputTarget, RetryConfig, StorageAccess, StorageBackend,
     StorageBackendBuildError,
     cloud::{endpoint_string, parse_endpoint, parse_positive_duration, validate_bucket_location},
+    http_client::StorageConnector,
 };
 
 /// Non-secret Google Cloud Storage settings for one command invocation.
@@ -55,7 +53,8 @@ struct GcsArgs {
     /// Send unsigned requests without discovering credentials.
     #[arg(id = "gcs-storage-anonymous", long = "gcs-anonymous")]
     anonymous: bool,
-    /// Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload.
+    /// Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for
+    /// a streaming upload.
     #[arg(
         id = "gcs-storage-request-timeout",
         long = "gcs-request-timeout",
@@ -180,7 +179,7 @@ const GOOG_COPY_SOURCE: HeaderName = HeaderName::from_static("x-goog-copy-source
 /// bytes on the wire; this check also covers the HTTP stack after the checksum and Cloud
 /// Storage's side before the bytes are stored.
 #[derive(Debug, Default)]
-struct UploadChecksumConnector(ReqwestConnector);
+struct UploadChecksumConnector(StorageConnector);
 
 impl HttpConnector for UploadChecksumConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {

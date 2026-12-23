@@ -240,7 +240,7 @@ Examples:
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -255,7 +255,7 @@ Examples:
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -263,7 +263,7 @@ Examples:
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 - `--arrow-compression <ARROW_COMPRESSION>` — Arrow IPC compression codec
 
   Default value: `none`
@@ -586,10 +586,10 @@ Examples:
 
   Possible values: `micros`, `nanos`, `picos`
 
-- `--bqs-read-idle-timeout <DURATION>` — Reconnect when an active ReadRows network wait remains idle this long
+- `--bqs-read-idle-timeout <DURATION>` — Reconnect when a ReadRows stream delivers no bytes for this long while a reader waits for it
 
   Default value: `60s`
-- `--bqs-read-retry-window <DURATION>` — Limit cumulative retry time for one ReadRows stream
+- `--bqs-read-retry-window <DURATION>` — Limit how long one ReadRows stream can keep failing, measured from the first failure after its last accepted rows
 
   Default value: `24h`
 - `--bqs-read-retry-initial-backoff <DURATION>` — Set the first ReadRows retry backoff
@@ -645,7 +645,7 @@ Detect the format of an input
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -660,7 +660,7 @@ Detect the format of an input
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -668,7 +668,7 @@ Detect the format of an input
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect`
 
@@ -725,7 +725,7 @@ Inspect arrow file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -740,7 +740,7 @@ Inspect arrow file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -748,7 +748,7 @@ Inspect arrow file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect parquet`
 
@@ -787,7 +787,7 @@ Inspect parquet file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -802,7 +802,7 @@ Inspect parquet file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -810,7 +810,7 @@ Inspect parquet file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect vortex`
 
@@ -848,7 +848,7 @@ Inspect vortex file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -863,7 +863,7 @@ Inspect vortex file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -871,7 +871,7 @@ Inspect vortex file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon completions`
 

@@ -49,8 +49,9 @@ impl RetryPlan {
 pub(crate) struct RetryBudget {
     scope: RetryScope,
     started: Duration,
-    retry_deadline: Duration,
+    retry_window: Duration,
     max_attempts: u32,
+    /// A retry needs at least this much time before the deadline.
     attempt_timeout: Duration,
     session_deadline: Option<Duration>,
 }
@@ -102,9 +103,6 @@ impl RetryBudget {
         if retry_window.is_zero() || max_attempts == 0 || attempt_timeout.is_zero() {
             return Err(RetryBudgetError::new(RetryBudgetErrorKind::InvalidDeadline));
         }
-        let retry_deadline = started
-            .checked_add(retry_window)
-            .ok_or_else(|| RetryBudgetError::new(RetryBudgetErrorKind::ArithmeticOverflow))?;
         let session_deadline = session_expiration
             .map(|deadline| {
                 deadline
@@ -115,7 +113,7 @@ impl RetryBudget {
         let budget = Self {
             scope,
             started,
-            retry_deadline,
+            retry_window,
             max_attempts,
             attempt_timeout,
             session_deadline,
@@ -136,16 +134,32 @@ impl RetryBudget {
         self.attempt_timeout
     }
 
+    /// The same budget, for a series of failures that began at `first_failure`.
+    pub(crate) const fn since(self, first_failure: Duration) -> Self {
+        Self {
+            started: first_failure,
+            ..self
+        }
+    }
+
+    fn retry_deadline(self) -> Duration {
+        self.started.saturating_add(self.retry_window)
+    }
+
     pub(crate) fn effective_deadline(self) -> Duration {
         self.session_deadline
-            .map_or(self.retry_deadline, |session| {
-                cmp::min(self.retry_deadline, session)
+            .map_or(self.retry_deadline(), |session| {
+                cmp::min(self.retry_deadline(), session)
             })
     }
 
     pub(crate) fn is_session_limited(self) -> bool {
         self.session_deadline
-            .is_some_and(|session| session <= self.retry_deadline)
+            .is_some_and(|session| session <= self.retry_deadline())
+    }
+
+    pub(crate) fn is_session_expired(self, now: Duration) -> bool {
+        self.session_deadline.is_some_and(|session| now >= session)
     }
 
     pub(crate) fn plan_retry(
