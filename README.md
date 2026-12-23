@@ -496,9 +496,11 @@ Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of the
 
 ### Stream directly to Google Cloud Storage
 
-`--gcs-stream-upload` uses one gRPC write stream per object. It sends encoded bytes as they become available and finishes the object after encoding succeeds. The default is to create only. Pass `--overwrite` to allow unconditional replacement.
+`--gcs-stream-upload` uses one gRPC write stream per object, each on its own connection, so a run needs a socket for every object it has open. It sends encoded bytes as they become available and finishes the object after encoding succeeds. The default is to create only. Pass `--overwrite` to allow unconditional replacement.
 
 `--gcs-if-generation-match N` selects the streaming writer for a single `--to gs://...` destination and replaces the object only if its live generation is `N`. Use `0` to create only. A generation mismatch fails the write. A failed streaming upload must be restarted from the beginning.
+
+During a streaming upload, `--gcs-request-timeout` limits how long GCS can be unresponsive: when it does not take data that is ready to send, or does not confirm the finished object. The time spent waiting for the query or the encoder does not count, however long it is. Without the option, there is no limit on how long a streaming upload waits for GCS.
 
 ```bash
 silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \
