@@ -500,7 +500,7 @@ Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of the
 
 `--gcs-if-generation-match N` selects the streaming writer for a single `--to gs://...` destination and replaces the object only if its live generation is `N`. Use `0` to create only. A generation mismatch fails the write. A failed streaming upload must be restarted from the beginning.
 
-During a streaming upload, `--gcs-request-timeout` limits how long GCS can be unresponsive: when it does not take data that is ready to send, or does not confirm the finished object. The time spent waiting for the query or the encoder does not count, however long it is. Without the option, a streaming upload waits for GCS forever.
+During a streaming upload, `--gcs-request-timeout` limits how long GCS can be unresponsive: when it does not take data that is ready to send, or does not confirm the finished object. The time spent waiting for the query or the encoder does not count, however long it is. Without the option, there is no limit on how long a streaming upload waits for GCS.
 
 ```bash
 silk-chiffon transform --from events.arrow --to gs://my-bucket/events.parquet \
