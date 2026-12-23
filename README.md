@@ -496,7 +496,7 @@ Each request that uploads bytes to Google Cloud Storage carries a CRC-32C of the
 
 ### Stream directly to Google Cloud Storage
 
-`--gcs-stream-upload` uses one gRPC write stream per object, each on its own connection. It sends encoded bytes as they become available and finishes the object after encoding succeeds. The default is to create only. Pass `--overwrite` to allow unconditional replacement.
+`--gcs-stream-upload` uses one gRPC write stream per object, each on its own connection, so a run needs a socket for every object it has open. It sends encoded bytes as they become available and finishes the object after encoding succeeds. The default is to create only. Pass `--overwrite` to allow unconditional replacement.
 
 `--gcs-if-generation-match N` selects the streaming writer for a single `--to gs://...` destination and replaces the object only if its live generation is `N`. Use `0` to create only. A generation mismatch fails the write. A failed streaming upload must be restarted from the beginning.
 
