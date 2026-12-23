@@ -189,8 +189,8 @@ fn cut_off(error: &tokio_postgres::Error) -> Option<&'static str> {
     }
 }
 
-/// Tries each address of the host until a server answers, and returns the `server_encoding` that it
-/// reported.
+/// Tries each address of the host until a server accepts the connection, and returns the
+/// `server_encoding` that it reported.
 async fn connect<T>(
     reference: &PostgresReference,
     password: Option<&[u8]>,
@@ -243,9 +243,10 @@ where
             },
             None => attempt.await.map_err(Into::into),
         };
-        // like libpq, do not try another address after a server refused the connection
+        // like libpq, do not try another address after a server accepted the connection, because the
+        // error of that address would replace the reason, such as a certificate that is not valid
         match &result {
-            Err(error) if sql_state(error).is_none() => {}
+            Err(error) if did_not_connect(error) => {}
             _ => break,
         }
     }
@@ -257,6 +258,15 @@ where
         result
     });
     Ok((client, connection, server_encoding))
+}
+
+/// Returns whether an attempt failed to open a socket or reached the `connect_timeout`.
+fn did_not_connect(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<tokio_postgres::Error>() {
+        // tokio-postgres says which step failed only in these words
+        Some(error) => error.to_string() == "error connecting to server",
+        None => true,
+    }
 }
 
 /// Returns the code of an error that the server sent.
@@ -442,6 +452,50 @@ mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("too many clients already"), "{error}");
         server.await.unwrap();
+    }
+
+    // these need a `localhost` with two addresses, as on macOS, to test more than one attempt
+
+    #[tokio::test]
+    async fn a_tls_error_is_not_replaced_by_the_error_of_the_next_address() {
+        let mut addresses = lookup_host(("localhost", 0)).await.unwrap();
+        let listener = TcpListener::bind(addresses.next().unwrap()).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; 8]).await.unwrap();
+            stream.write_all(b"N").await.unwrap();
+        });
+
+        let url = format!("postgres://reader@localhost:{port}/sales?sslmode=require");
+        let reference =
+            PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+                .unwrap();
+        let error = Session::open(&reference, None, false, uncounted())
+            .await
+            .err()
+            .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains("does not support TLS"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_refuses_the_connection_is_skipped() {
+        let addresses = lookup_host(("localhost", 0)).await.unwrap();
+        let listener = TcpListener::bind(addresses.last().unwrap()).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let url = format!("postgres://reader@localhost:{port}/sales?connect_timeout=1");
+        let reference =
+            PostgresReference::parse(&url, Some("SELECT 1"), |_| Err(VarError::NotPresent))
+                .unwrap();
+        // the server never answers, so only whether it was reached matters
+        let _ = Session::open(&reference, None, false, uncounted()).await;
+        timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the last address was not tried")
+            .unwrap();
     }
 
     #[tokio::test]
