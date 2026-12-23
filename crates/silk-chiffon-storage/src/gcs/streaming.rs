@@ -1,8 +1,11 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures::{StreamExt, channel::mpsc};
+use futures::{Stream, StreamExt, channel::mpsc, stream};
 use googleapis_tonic_google_storage_v2::google::storage::v2::{
     ChecksummedData, Object, ObjectChecksums, WriteObjectRequest, WriteObjectSpec,
     storage_client::StorageClient,
@@ -10,6 +13,7 @@ use googleapis_tonic_google_storage_v2::google::storage::v2::{
     write_object_response::WriteStatus,
 };
 use object_store::gcp::GcpCredentialProvider;
+use parking_lot::Mutex;
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -29,6 +33,7 @@ pub(crate) const MAX_WRITE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct StreamingClient {
     channel: Channel,
     credentials: Option<GcpCredentialProvider>,
+    timeout: Option<Duration>,
 }
 
 impl StreamingClient {
@@ -46,12 +51,10 @@ impl StreamingClient {
                 "a plaintext --gcs-grpc-endpoint requires --gcs-anonymous"
             );
         }
-        if let Some(timeout) = timeout {
-            endpoint = endpoint.timeout(timeout);
-        }
         Ok(Self {
             channel: endpoint.connect_lazy(),
             credentials,
+            timeout,
         })
     }
 }
@@ -153,7 +156,9 @@ impl StreamingUpload {
             terminal,
             describe,
         );
-        let mut request = Request::new(messages);
+        // the wait for the connection counts too
+        let waiting_since = Arc::new(Mutex::new(Some(Instant::now())));
+        let mut request = Request::new(record_waits(messages, Arc::clone(&waiting_since)));
         request
             .metadata_mut()
             .insert("x-goog-request-params", routing.parse()?);
@@ -162,9 +167,14 @@ impl StreamingUpload {
                 .metadata_mut()
                 .insert("authorization", authorization);
         }
-        let result = StorageClient::new(self.client.channel)
-            .write_object(request)
-            .await;
+        let mut storage = StorageClient::new(self.client.channel);
+        let result = tokio::select! {
+            biased;
+            result = storage.write_object(request) => result,
+            timeout = waited_too_long(&waiting_since, self.client.timeout) => anyhow::bail!(
+                "GCS did not respond within the --gcs-request-timeout of {timeout:?}"
+            ),
+        };
         // A real GCS rejection must win over the missing local completion caused by that rejection.
         let response = result.context("GCS WriteObject")?.into_inner();
         let Some(WriteStatus::Resource(object)) = response.write_status else {
@@ -184,6 +194,45 @@ impl StreamingUpload {
     }
 }
 
+/// Sets `waiting_since` while GCS holds up the upload, and clears it while the query or the encoder does.
+///
+/// The transport asks for the next message only once GCS has room for more data. So the wait for GCS
+/// lasts from one message until the transport asks for the next, and from the end of the stream until
+/// the response.
+fn record_waits(
+    messages: impl Stream<Item = WriteObjectRequest>,
+    waiting_since: Arc<Mutex<Option<Instant>>>,
+) -> impl Stream<Item = WriteObjectRequest> {
+    let mut messages = Box::pin(messages);
+    stream::poll_fn(move |context| {
+        let message = messages.poll_next_unpin(context);
+        *waiting_since.lock() = message.is_ready().then(Instant::now);
+        message
+    })
+}
+
+/// Returns `timeout` once one wait for GCS has lasted that long.
+///
+/// A limit on the whole RPC would also count the time to run the query and encode the file, and end a
+/// healthy upload.
+async fn waited_too_long(
+    waiting_since: &Mutex<Option<Instant>>,
+    timeout: Option<Duration>,
+) -> Duration {
+    let Some(timeout) = timeout else {
+        return std::future::pending().await;
+    };
+    loop {
+        let waited = waiting_since
+            .lock()
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        match timeout.checked_sub(waited) {
+            Some(left) if !left.is_zero() => tokio::time::sleep(left).await,
+            _ => return timeout,
+        }
+    }
+}
+
 fn write_requests(
     spec: WriteObjectSpec,
     target: Url,
@@ -192,7 +241,7 @@ fn write_requests(
     mut bytes: mpsc::Receiver<Bytes>,
     mut terminal: oneshot::Receiver<TerminalAction>,
     describe: oneshot::Sender<Result<UploadedObject, tokio::task::JoinError>>,
-) -> impl futures::Stream<Item = WriteObjectRequest> {
+) -> impl Stream<Item = WriteObjectRequest> {
     async_stream::stream! {
         let mut first = Some(FirstMessage::WriteObjectSpec(spec));
         let mut hasher = ObjectHasher::new(algorithms);
@@ -268,8 +317,112 @@ fn write_requests(
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
     use futures::{SinkExt, pin_mut};
+    use http::{HeaderMap, HeaderValue, Response};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{body::Incoming, server::conn::http2, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    const LIMIT: Duration = Duration::from_millis(300);
+
+    /// Uploads `chunks` to `server`. The input takes `delay` before each chunk and before the end.
+    async fn upload(
+        server: &TcpListener,
+        chunks: Vec<Bytes>,
+        delay: Duration,
+    ) -> Result<Option<UploadedObject>, ObjectUploadError> {
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let upload = StreamingUpload {
+            client: StreamingClient::new(endpoint, None, Some(LIMIT)).unwrap(),
+            target: Url::parse("gs://test/export.parquet").unwrap(),
+            spec: WriteObjectSpec {
+                resource: Some(Object::default()),
+                ..WriteObjectSpec::default()
+            },
+        };
+        let (mut output, input) = mpsc::channel(1);
+        let (complete, terminal) = oneshot::channel();
+        tokio::spawn(async move {
+            for chunk in chunks {
+                sleep(delay).await;
+                if output.send(chunk).await.is_err() {
+                    return;
+                }
+            }
+            sleep(delay).await;
+            let _ = complete.send(TerminalAction::Complete);
+        });
+        let run = upload.run(
+            HashAlgorithms::default(),
+            Arc::new(Semaphore::new(1)),
+            input,
+            terminal,
+            CancellationToken::new(),
+        );
+        timeout(Duration::from_secs(10), run)
+            .await
+            .expect("no limit applied")
+    }
+
+    #[tokio::test]
+    async fn the_timeout_does_not_count_a_slow_input() {
+        // a WriteObjectResponse whose resource has generation 7, after the prefix with its length
+        const FINALIZED: &[u8] = &[0, 0, 0, 0, 4, 0x12, 2, 0x18, 7];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let answer = service_fn(|request: http::Request<Incoming>| async {
+                request.into_body().collect().await.unwrap();
+                let trailers = HeaderMap::from_iter([(
+                    http::HeaderName::from_static("grpc-status"),
+                    HeaderValue::from_static("0"),
+                )]);
+                let body = Full::new(Bytes::from_static(FINALIZED))
+                    .with_trailers(async { Some(Ok::<_, Infallible>(trailers)) });
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(body)
+                        .unwrap(),
+                )
+            });
+            http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), answer)
+                .await
+        };
+        let chunks = vec![
+            Bytes::from_static(b"rows"),
+            Bytes::from(vec![0; MAX_WRITE_CHUNK_BYTES]),
+        ];
+        let uploaded = tokio::select! {
+            uploaded = upload(&listener, chunks, LIMIT * 2) => uploaded.unwrap().unwrap(),
+            served = serve => panic!("the server stopped first: {served:?}"),
+        };
+        assert_eq!(uploaded.bytes_written(), 4 + MAX_WRITE_CHUNK_BYTES as u64);
+    }
+
+    #[tokio::test]
+    async fn the_timeout_ends_an_upload_that_gcs_does_not_answer() {
+        // the system accepts the connection, and nothing reads from it
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // the first waits for the response, and the second for room to send more data
+        for chunks in [
+            vec![Bytes::from_static(b"rows")],
+            vec![Bytes::from(vec![0; MAX_WRITE_CHUNK_BYTES]); 8],
+        ] {
+            let error = upload(&listener, chunks, Duration::ZERO).await.unwrap_err();
+            let error = format!("{:#}", anyhow::Error::new(error));
+            assert!(error.contains("--gcs-request-timeout"), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn writes_ordered_checked_messages_and_finishes_only_on_complete() {

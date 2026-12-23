@@ -255,7 +255,7 @@ Examples:
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage request, including a streaming RPC
+- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -660,7 +660,7 @@ Detect the format of an input
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage request, including a streaming RPC
+- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -740,7 +740,7 @@ Inspect arrow file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage request, including a streaming RPC
+- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -802,7 +802,7 @@ Inspect parquet file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage request, including a streaming RPC
+- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -863,7 +863,7 @@ Inspect vortex file metadata and structure
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
 - `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage request, including a streaming RPC
+- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests

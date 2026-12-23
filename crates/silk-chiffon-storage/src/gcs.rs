@@ -55,7 +55,7 @@ struct GcsArgs {
     /// Send unsigned requests without discovering credentials.
     #[arg(id = "gcs-storage-anonymous", long = "gcs-anonymous")]
     anonymous: bool,
-    /// Limit each Google Cloud Storage request, including a streaming RPC.
+    /// Limit each Google Cloud Storage HTTP request, or how long GCS can be unresponsive during a streaming upload.
     #[arg(
         id = "gcs-storage-request-timeout",
         long = "gcs-request-timeout",
