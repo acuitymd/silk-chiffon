@@ -701,7 +701,7 @@ just verify         # type-check, format, lint, and regenerate docs/CLI.md
 
 `just verify` is the pre-push gate. Because it regenerates `docs/CLI.md`, the CLI reference tracks the code without anyone having to remember to update it.
 
-Design docs in [`docs/design`](docs/design) explain how a part of silk-chiffon works and why, for people who change it. So far there is one, for [the Postgres input](docs/design/postgres-input.md).
+Design docs, for people who change the code, are in [`docs/design`](docs/design). [Postgres input](docs/design/postgres-input.md) explains why that input works the way it does.
 
 ## License
 
