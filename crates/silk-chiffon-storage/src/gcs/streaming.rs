@@ -1,11 +1,8 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{pin::pin, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
-use futures::{Stream, StreamExt, channel::mpsc, stream};
+use futures::{SinkExt, Stream, StreamExt, channel::mpsc};
 use googleapis_tonic_google_storage_v2::google::storage::v2::{
     ChecksummedData, Object, ObjectChecksums, WriteObjectRequest, WriteObjectSpec,
     storage_client::StorageClient,
@@ -13,8 +10,10 @@ use googleapis_tonic_google_storage_v2::google::storage::v2::{
     write_object_response::WriteStatus,
 };
 use object_store::gcp::GcpCredentialProvider;
-use parking_lot::Mutex;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request,
@@ -33,14 +32,14 @@ pub(crate) const MAX_WRITE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct StreamingClient {
     channel: Channel,
     credentials: Option<GcpCredentialProvider>,
-    timeout: Option<Duration>,
+    unresponsive_limit: Option<Duration>,
 }
 
 impl StreamingClient {
     pub(super) fn new(
         endpoint: String,
         credentials: Option<GcpCredentialProvider>,
-        timeout: Option<Duration>,
+        unresponsive_limit: Option<Duration>,
     ) -> Result<Self> {
         let mut endpoint = Endpoint::from_shared(endpoint)?.http2_adaptive_window(true);
         if endpoint.uri().scheme_str() == Some("https") {
@@ -54,7 +53,7 @@ impl StreamingClient {
         Ok(Self {
             channel: endpoint.connect_lazy(),
             credentials,
-            timeout,
+            unresponsive_limit,
         })
     }
 }
@@ -156,9 +155,9 @@ impl StreamingUpload {
             terminal,
             describe,
         );
-        // the wait for the connection counts too
-        let waiting_since = Arc::new(Mutex::new(Some(Instant::now())));
-        let mut request = Request::new(record_waits(messages, Arc::clone(&waiting_since)));
+        // without a buffer, sending a message waits until the transport takes it
+        let (sender, requests) = mpsc::channel(0);
+        let mut request = Request::new(requests);
         request
             .metadata_mut()
             .insert("x-goog-request-params", routing.parse()?);
@@ -171,9 +170,11 @@ impl StreamingUpload {
         let result = tokio::select! {
             biased;
             result = storage.write_object(request) => result,
-            timeout = waited_too_long(&waiting_since, self.client.timeout) => anyhow::bail!(
-                "GCS did not respond within the --gcs-request-timeout of {timeout:?}"
-            ),
+            unresponsive = send_until_unresponsive(
+                messages,
+                sender,
+                self.client.unresponsive_limit,
+            ) => return Err(unresponsive),
         };
         // A real GCS rejection must win over the missing local completion caused by that rejection.
         let response = result.context("GCS WriteObject")?.into_inner();
@@ -194,43 +195,31 @@ impl StreamingUpload {
     }
 }
 
-/// Sets `waiting_since` while GCS holds up the upload, and clears it while the query or the encoder does.
-///
-/// The transport asks for the next message only once GCS has room for more data. So the wait for GCS
-/// lasts from one message until the transport asks for the next, and from the end of the stream until
-/// the response.
-fn record_waits(
-    messages: impl Stream<Item = WriteObjectRequest>,
-    waiting_since: Arc<Mutex<Option<Instant>>>,
-) -> impl Stream<Item = WriteObjectRequest> {
-    let mut messages = Box::pin(messages);
-    stream::poll_fn(move |context| {
-        let message = messages.poll_next_unpin(context);
-        *waiting_since.lock() = message.is_ready().then(Instant::now);
-        message
-    })
-}
-
-/// Returns `timeout` once one wait for GCS has lasted that long.
+/// Sends `messages`, and returns an error once GCS did not take one, or did not respond after the last
+/// one, for as long as `limit`.
 ///
 /// A limit on the whole RPC would also count the time to run the query and encode the file, and end a
 /// healthy upload.
-async fn waited_too_long(
-    waiting_since: &Mutex<Option<Instant>>,
-    timeout: Option<Duration>,
-) -> Duration {
-    let Some(timeout) = timeout else {
-        return std::future::pending().await;
-    };
-    loop {
-        let waited = waiting_since
-            .lock()
-            .map_or(Duration::ZERO, |since| since.elapsed());
-        match timeout.checked_sub(waited) {
-            Some(left) if !left.is_zero() => tokio::time::sleep(left).await,
-            _ => return timeout,
+async fn send_until_unresponsive(
+    messages: impl Stream<Item = WriteObjectRequest>,
+    mut sender: mpsc::Sender<WriteObjectRequest>,
+    limit: Option<Duration>,
+) -> anyhow::Error {
+    let limit = limit.unwrap_or(Duration::MAX);
+    let unresponsive =
+        || anyhow!("GCS did not respond within the --gcs-request-timeout of {limit:?}");
+    let mut messages = pin!(messages);
+    while let Some(message) = messages.next().await {
+        match timeout(limit, sender.send(message)).await {
+            Ok(Ok(())) => {}
+            // the RPC ended, and its result says why
+            Ok(Err(_)) => break,
+            Err(_) => return unresponsive(),
         }
     }
+    drop(sender);
+    tokio::time::sleep(limit).await;
+    unresponsive()
 }
 
 fn write_requests(
@@ -320,15 +309,12 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
-    use futures::{SinkExt, pin_mut};
+    use futures::pin_mut;
     use http::{HeaderMap, HeaderValue, Response};
     use http_body_util::{BodyExt, Full};
     use hyper::{body::Incoming, server::conn::http2, service::service_fn};
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use tokio::{
-        net::TcpListener,
-        time::{sleep, timeout},
-    };
+    use tokio::{net::TcpListener, time::sleep};
 
     const LIMIT: Duration = Duration::from_millis(300);
 
@@ -413,12 +399,21 @@ mod tests {
     async fn the_timeout_ends_an_upload_that_gcs_does_not_answer() {
         // the system accepts the connection, and nothing reads from it
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        // the first waits for the response, and the second for room to send more data
-        for chunks in [
-            vec![Bytes::from_static(b"rows")],
-            vec![Bytes::from(vec![0; MAX_WRITE_CHUNK_BYTES]); 8],
+        for (chunks, delay) in [
+            // waits for the response
+            (vec![Bytes::from_static(b"rows")], Duration::ZERO),
+            // wait for room to send more data
+            (
+                vec![Bytes::from(vec![0; MAX_WRITE_CHUNK_BYTES]); 8],
+                Duration::ZERO,
+            ),
+            // the transport takes several small messages at once, and looks for one more
+            (
+                vec![Bytes::from(vec![0; 10_000]); 200],
+                Duration::from_millis(1),
+            ),
         ] {
-            let error = upload(&listener, chunks, Duration::ZERO).await.unwrap_err();
+            let error = upload(&listener, chunks, delay).await.unwrap_err();
             let error = format!("{:#}", anyhow::Error::new(error));
             assert!(error.contains("--gcs-request-timeout"), "{error}");
         }
