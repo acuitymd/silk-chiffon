@@ -506,7 +506,12 @@ impl StorageSession {
                             source,
                         })?;
                 let object_store = CachedObjectStore {
-                    read_only: crate::handle::read_only_store(Arc::clone(&writable)),
+                    read_only: crate::handle::read_only_store(
+                        Arc::clone(&writable),
+                        retry
+                            .filter(|retry| retry.max_retries > 0)
+                            .map(|retry| retry.retry_timeout),
+                    ),
                     writable,
                 };
                 entry.insert(object_store).clone()

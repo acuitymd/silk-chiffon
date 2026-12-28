@@ -48,7 +48,13 @@ impl CommandResources {
             .context("failed to initialize BigQuery Application Default Credentials")?,
         );
         let discovered_universe = if args.universe_domain.is_none() {
-            credentials_impl.universe_domain().await
+            // the credentials library sets no limit on a metadata server that does not answer
+            let limit = TransportConfig::default().request_timeout;
+            tokio::time::timeout(limit, credentials_impl.universe_domain())
+                .await
+                .with_context(|| {
+                    format!("the credentials server did not respond within {limit:?}")
+                })?
         } else {
             None
         };
@@ -73,6 +79,7 @@ impl CommandResources {
             .context("invalid BigQuery response safety limit")?;
         let transport_config = TransportConfig {
             max_decoding_message_size: args.max_response_bytes,
+            read_idle_timeout: args.read_idle_timeout,
             ..TransportConfig::default()
         };
         let read_connection_count = transport_config.grpc_connections.get();

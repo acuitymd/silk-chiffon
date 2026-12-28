@@ -1,12 +1,23 @@
-use std::{error::Error, fmt, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use futures::Stream;
 
+use tokio::time::{Sleep, sleep, timeout};
 use tonic::{
     Request, Response, Status,
+    body::Body as TonicBody,
     codec::Streaming,
+    codegen::{Body, BoxFuture, Bytes, Service},
     metadata::{Ascii, MetadataKey, MetadataValue},
-    transport::{Channel, Endpoint},
+    transport::{Channel, ClientTlsConfig, Endpoint},
 };
 use url::{Host, Url};
 
@@ -88,6 +99,10 @@ impl RequestContext {
 pub struct TransportConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
+    /// How long an open ReadRows stream can deliver no bytes while a reader waits for it.
+    pub read_idle_timeout: Duration,
+    /// How long a gRPC connection can be silent before a ping checks it, and how long the ping waits.
+    pub keepalive: Duration,
     pub max_decoding_message_size: usize,
     pub max_encoding_message_size: usize,
     pub grpc_connections: NonZeroUsize,
@@ -100,6 +115,9 @@ impl Default for TransportConfig {
         Self {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(60),
+            read_idle_timeout: Duration::from_secs(60),
+            // as in Google's client for Java
+            keepalive: Duration::from_secs(60),
             max_decoding_message_size: 256 * 1024 * 1024,
             max_encoding_message_size: 16 * 1024 * 1024,
             grpc_connections: NonZeroUsize::MIN,
@@ -388,10 +406,11 @@ pub(crate) fn endpoint_is_loopback(endpoint: &Url) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct StorageTransport {
-    clients: Arc<[BigQueryReadClient<Channel>]>,
+    clients: Arc<[BigQueryReadClient<IdleLimitedChannel>]>,
     read_client_index: usize,
     credentials: SharedCredentialsProvider,
     unary_timeout: Duration,
+    read_idle_timeout: Duration,
 }
 
 pub(crate) type ReadRowsResponseStream =
@@ -451,14 +470,32 @@ impl StorageTransport {
         let mut endpoint = Endpoint::new(endpoints.storage().to_string())
             .map_err(StorageTransportError::Connect)?
             .connect_timeout(config.connect_timeout)
+            // without pings, every retry of a read would use a connection that is dead but not closed
+            .http2_keep_alive_interval(config.keepalive)
+            .keep_alive_timeout(config.keepalive)
+            .keep_alive_while_idle(true)
             .user_agent(USER_AGENT)
             .map_err(StorageTransportError::Connect)?;
+        if endpoint.uri().scheme_str() == Some("https") {
+            // `connect_timeout` covers only TCP
+            let tls = ClientTlsConfig::new()
+                .with_enabled_roots()
+                .timeout(config.connect_timeout);
+            endpoint = endpoint
+                .tls_config(tls)
+                .map_err(StorageTransportError::Connect)?;
+        }
         if let Some(window) = config.http2_initial_stream_window_size {
             endpoint = endpoint.initial_stream_window_size(window);
         }
-        if let Some(window) = config.http2_initial_connection_window_size {
-            endpoint = endpoint.initial_connection_window_size(window);
-        }
+        // A stream that nobody reads keeps the data that it received. With the default of 5 MiB for the
+        // connection, a few of those leave no room for the stream that a reader waits for. Each stream
+        // still has its own window.
+        endpoint = endpoint.initial_connection_window_size(
+            config
+                .http2_initial_connection_window_size
+                .unwrap_or(MAX_HTTP2_WINDOW_SIZE),
+        );
         if let Some(enabled) = config.http2_adaptive_window() {
             endpoint = endpoint.http2_adaptive_window(enabled);
         }
@@ -470,7 +507,7 @@ impl StorageTransport {
         let clients = channels
             .into_iter()
             .map(|channel| {
-                BigQueryReadClient::new(channel)
+                BigQueryReadClient::new(IdleLimitedChannel(channel))
                     .max_decoding_message_size(config.max_decoding_message_size)
                     .max_encoding_message_size(config.max_encoding_message_size)
             })
@@ -481,6 +518,7 @@ impl StorageTransport {
             read_client_index: 0,
             credentials,
             unary_timeout: config.request_timeout,
+            read_idle_timeout: config.read_idle_timeout,
         })
     }
 
@@ -498,20 +536,15 @@ impl StorageTransport {
         &self,
         request: CreateReadSessionRequest,
         context: RequestContext,
+        limit: Duration,
     ) -> Result<Response<ReadSession>, StorageTransportError> {
-        tokio::time::timeout(self.unary_timeout, async {
+        timeout(limit, async {
             let table = request
                 .read_session
                 .as_ref()
                 .map_or_else(String::new, |session| session.table.clone());
             let request = self
-                .request(
-                    request,
-                    "read_session.table",
-                    &table,
-                    Some(self.unary_timeout),
-                    &context,
-                )
+                .request(request, "read_session.table", &table, Some(limit), &context)
                 .await?;
             self.clients[0]
                 .clone()
@@ -533,9 +566,12 @@ impl StorageTransport {
         context: RequestContext,
     ) -> Result<Response<Streaming<ReadRowsResponse>>, StorageTransportError> {
         let route = request.read_stream.clone();
-        let request = self
+        let mut request = self
             .request(request, "read_stream", &route, None, &context)
             .await?;
+        request
+            .extensions_mut()
+            .insert(IdleLimit(self.read_idle_timeout));
         self.clients[self.read_client_index]
             .clone()
             .read_rows(request)
@@ -548,17 +584,20 @@ impl StorageTransport {
         message: T,
         route_name: &'static str,
         route_value: &str,
-        timeout: Option<Duration>,
+        limit: Option<Duration>,
         context: &RequestContext,
     ) -> Result<Request<T>, StorageTransportError> {
-        let auth = self
-            .credentials
-            .headers(context)
+        let auth = timeout(self.unary_timeout, self.credentials.headers(context))
             .await
+            .map_err(|_| {
+                StorageTransportError::Status(Status::deadline_exceeded(
+                    "the credentials server did not respond",
+                ))
+            })?
             .map_err(StorageTransportError::Credentials)?;
         let mut request = Request::new(message);
-        if let Some(timeout) = timeout {
-            request.set_timeout(timeout);
+        if let Some(limit) = limit {
+            request.set_timeout(limit);
         }
         let routing = url::form_urlencoded::Serializer::new(String::new())
             .append_pair(route_name, route_value)
@@ -575,6 +614,84 @@ impl StorageTransport {
         );
         apply_auth_metadata(request.metadata_mut(), &auth)?;
         Ok(request)
+    }
+}
+
+/// In a request's extensions: how long its response can deliver no bytes while a reader waits.
+#[derive(Clone, Copy, Debug)]
+struct IdleLimit(Duration);
+
+#[derive(Debug, thiserror::Error)]
+#[error("the server sent nothing for {0:?}")]
+struct Idle(Duration);
+
+pub(crate) fn is_idle(status: &Status) -> bool {
+    status.source().is_some_and(|error| error.is::<Idle>())
+}
+
+/// Applies the [`IdleLimit`] of each request.
+///
+/// A limit on the wait for a whole message would also count the time in which a large one arrives over a
+/// slow network.
+#[derive(Clone)]
+struct IdleLimitedChannel(Channel);
+
+impl Service<http::Request<TonicBody>> for IdleLimitedChannel {
+    type Response = http::Response<TonicBody>;
+    type Error = tonic::transport::Error;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
+        let limit = request.extensions().get::<IdleLimit>().copied();
+        let response = self.0.call(request);
+        Box::pin(async move {
+            let response = response.await?;
+            Ok(match limit {
+                Some(IdleLimit(limit)) => response.map(|inner| {
+                    TonicBody::new(IdleLimitedBody {
+                        inner,
+                        limit,
+                        waiting: None,
+                    })
+                }),
+                None => response,
+            })
+        })
+    }
+}
+
+struct IdleLimitedBody {
+    inner: TonicBody,
+    limit: Duration,
+    waiting: Option<Pin<Box<Sleep>>>,
+}
+
+impl Body for IdleLimitedBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+        // before the timer, because data can have arrived while the reader was busy
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            self.waiting = None;
+            return Poll::Ready(frame);
+        }
+        let limit = self.limit;
+        let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(limit)));
+        ready!(waiting.as_mut().poll(cx));
+        self.waiting = None;
+        Poll::Ready(Some(Err(Status::from_error(Box::new(Idle(limit))))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
     }
 }
 
@@ -687,10 +804,19 @@ mod grpc_tests {
 
 #[cfg(test)]
 mod endpoint_integration_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use axum::{Router, routing::get};
-    use futures::stream;
+    use futures::{StreamExt, stream};
+    use http_body_util::{BodyExt, StreamBody};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        time::Instant,
+    };
     use tonic::service::Routes;
 
     use super::*;
@@ -701,6 +827,7 @@ mod endpoint_integration_tests {
             SplitReadStreamRequest, SplitReadStreamResponse,
             big_query_read_server::{BigQueryRead, BigQueryReadServer},
         },
+        retry::{ReadRowsFailure, classify_read_rows},
         snapshot::{ServerClockProbe, SystemMonotonicClock, TokioSleeper},
     };
 
@@ -719,13 +846,15 @@ mod endpoint_integration_tests {
             Ok(Response::new(ReadSession::default()))
         }
 
-        type ReadRowsStream = stream::Empty<Result<ReadRowsResponse, Status>>;
+        type ReadRowsStream = stream::BoxStream<'static, Result<ReadRowsResponse, Status>>;
 
+        /// Sends one message, and then nothing.
         async fn read_rows(
             &self,
             _request: Request<ReadRowsRequest>,
         ) -> Result<Response<Self::ReadRowsStream>, Status> {
-            Ok(Response::new(stream::empty()))
+            let message = stream::iter([Ok(ReadRowsResponse::default())]);
+            Ok(Response::new(message.chain(stream::pending()).boxed()))
         }
 
         async fn split_read_stream(
@@ -802,6 +931,7 @@ mod endpoint_integration_tests {
             .create_read_session(
                 CreateReadSessionRequest::default(),
                 RequestContext::new("create_read_session", 1),
+                config.request_timeout,
             )
             .await
             .unwrap();
@@ -810,5 +940,178 @@ mod endpoint_integration_tests {
         assert_eq!(service.create_calls.load(Ordering::SeqCst), 1);
         assert_eq!(credentials_impl.0.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    async fn serve_storage() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let grpc = BigQueryReadServer::new(SharedEndpointFake::default());
+        let router = Routes::new(grpc).into_axum_router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        address
+    }
+
+    async fn connect_with(
+        endpoint: &str,
+        config: TransportConfig,
+    ) -> Result<StorageTransport, StorageTransportError> {
+        let endpoints = EndpointSet::new(None, Some(endpoint)).unwrap();
+        let credentials = Arc::new(CountingCredentials(AtomicUsize::new(0)));
+        StorageTransport::connect(credentials, &endpoints, config).await
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Loss {
+        Close,
+        Reset,
+        Silence,
+    }
+
+    /// Forwards connections to `server`. The first one fails when `trigger` fires.
+    async fn relay(server: SocketAddr, loss: Loss, trigger: oneshot::Receiver<()>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut trigger = Some(trigger);
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut server = TcpStream::connect(server).await.unwrap();
+                let trigger = trigger.take();
+                tokio::spawn(async move {
+                    let forward = tokio::io::copy_bidirectional(&mut client, &mut server);
+                    let Some(trigger) = trigger else {
+                        let _ = forward.await;
+                        return;
+                    };
+                    tokio::select! {
+                        _ = forward => return,
+                        _ = trigger => {}
+                    }
+                    match loss {
+                        Loss::Close => {}
+                        Loss::Reset => client.set_zero_linger().unwrap(),
+                        Loss::Silence => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_read_continues_on_another_connection_after_one_is_lost() {
+        for loss in [Loss::Close, Loss::Reset, Loss::Silence] {
+            let (trigger, triggered) = oneshot::channel();
+            let address = relay(serve_storage().await, loss, triggered).await;
+            let config = TransportConfig {
+                keepalive: Duration::from_millis(200),
+                ..TransportConfig::default()
+            };
+            let storage = connect_with(&format!("http://{address}"), config)
+                .await
+                .unwrap();
+            let read = async || {
+                let context = RequestContext::new("read_rows", 1);
+                let rows = storage.read_rows(ReadRowsRequest::default(), context);
+                rows.await.unwrap().into_inner()
+            };
+            let mut rows = read().await;
+            rows.next().await.unwrap().unwrap();
+            trigger.send(()).unwrap();
+
+            let status = timeout(Duration::from_secs(5), rows.next())
+                .await
+                .unwrap_or_else(|_| panic!("{loss:?} goes unnoticed"))
+                .unwrap()
+                .unwrap_err();
+            let decision = classify_read_rows(ReadRowsFailure::Status(&status));
+            assert!(decision.is_retry(), "{loss:?}, {status:?}, {decision:?}");
+            read().await.next().await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_delivers_nothing_is_idle() {
+        let config = TransportConfig {
+            read_idle_timeout: Duration::from_millis(200),
+            ..TransportConfig::default()
+        };
+        let endpoint = format!("http://{}", serve_storage().await);
+        let storage = connect_with(&endpoint, config).await.unwrap();
+        let context = RequestContext::new("read_rows", 1);
+        let rows = storage.read_rows(ReadRowsRequest::default(), context);
+        let mut rows = rows.await.unwrap().into_inner();
+        rows.next().await.unwrap().unwrap();
+        // the time in which nobody reads does not count
+        sleep(Duration::from_millis(400)).await;
+        let started = Instant::now();
+        let status = timeout(Duration::from_secs(5), rows.next()).await;
+        let status = status.expect("the wait has a limit").unwrap().unwrap_err();
+        assert!(is_idle(&status), "{status:?}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_can_take_longer_than_the_idle_limit() {
+        let frames = stream::iter(0..5).then(async |_| {
+            sleep(Duration::from_secs(40)).await;
+            Ok::<_, Status>(http_body::Frame::data(Bytes::from_static(b"piece")))
+        });
+        let mut body = IdleLimitedBody {
+            inner: TonicBody::new(StreamBody::new(Box::pin(frames.chain(stream::pending())))),
+            limit: Duration::from_secs(60),
+            waiting: None,
+        };
+        for _ in 0..5 {
+            body.frame().await.unwrap().unwrap();
+        }
+        assert!(is_idle(&body.frame().await.unwrap().unwrap_err()));
+    }
+
+    #[derive(Debug)]
+    struct SilentCredentials;
+
+    #[tonic::async_trait]
+    impl CredentialsProvider for SilentCredentials {
+        async fn headers(&self, _context: &RequestContext) -> Result<AuthHeaders, CredentialError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credentials_server_that_does_not_answer_is_a_temporary_failure() {
+        let config = TransportConfig {
+            request_timeout: Duration::from_millis(200),
+            ..TransportConfig::default()
+        };
+        let endpoint = format!("http://{}", serve_storage().await);
+        let endpoints = EndpointSet::new(None, Some(&endpoint)).unwrap();
+        let storage = StorageTransport::connect(Arc::new(SilentCredentials), &endpoints, config)
+            .await
+            .unwrap();
+        let context = RequestContext::new("read_rows", 1);
+        let rows = storage.read_rows(ReadRowsRequest::default(), context);
+        let result = timeout(Duration::from_secs(5), rows).await;
+        let Err(StorageTransportError::Status(status)) = result.expect("the wait has a limit")
+        else {
+            panic!("expected a status");
+        };
+        assert!(classify_read_rows(ReadRowsFailure::Status(&status)).is_retry());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_the_tls_handshake_is_an_error() {
+        // the system accepts the connection, and nothing reads from it
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = TransportConfig {
+            connect_timeout: Duration::from_millis(200),
+            ..TransportConfig::default()
+        };
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        let result = timeout(Duration::from_secs(5), connect_with(&endpoint, config)).await;
+        assert!(matches!(
+            result.expect("the handshake has a limit"),
+            Err(StorageTransportError::Connect(_))
+        ));
     }
 }

@@ -49,12 +49,17 @@ mod error;
 pub mod gcs;
 mod handle;
 mod hash;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+mod http_client;
 mod input;
 pub mod local;
 mod location;
 mod output;
 mod pattern;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+mod progress;
 mod registry;
+mod resume;
 mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;

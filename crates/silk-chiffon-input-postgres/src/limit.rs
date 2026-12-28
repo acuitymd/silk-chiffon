@@ -29,6 +29,11 @@ impl ConnectionLimit {
         self.max.get()
     }
 
+    /// How many connections the command has open.
+    pub(crate) fn open_connections(&self) -> usize {
+        self.open.load(Ordering::Relaxed)
+    }
+
     /// Counts a connection that a read needs, even if it exceeds the limit.
     pub(crate) fn add_needed(&self) -> CountedConnection {
         self.open.fetch_add(1, Ordering::Relaxed);

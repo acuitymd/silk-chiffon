@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -31,6 +32,10 @@ use crate::{
     tasks::Tasks,
 };
 
+/// How long a source waits for its lock when the command already has others, which could be what the
+/// session that blocks it waits for.
+const LOCK_LIMIT: Duration = Duration::from_secs(30);
+
 /// A table or query.
 pub(crate) struct PostgresTable {
     pub(crate) source: DescribedSource,
@@ -48,7 +53,14 @@ impl PostgresTable {
     ) -> Result<Self> {
         let snapshot =
             SourceSnapshot::open(reference, password, enable_row_security, limit).await?;
-        let source = describe(&snapshot.first_session, &snapshot.reference.source).await?;
+        // one of them is the first session of this source
+        let lock_limit = (snapshot.limit.open_connections() > 1).then_some(LOCK_LIMIT);
+        let source = describe(
+            &snapshot.first_session,
+            &snapshot.reference.source,
+            lock_limit,
+        )
+        .await?;
         Ok(Self {
             source,
             snapshot: Arc::new(snapshot),
