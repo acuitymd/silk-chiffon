@@ -566,6 +566,7 @@ impl Sink {
         schema: &SchemaRef,
     ) -> Result<WriterPropertiesBuilder> {
         let mut sorting_columns = Vec::new();
+        let leaf_columns = parquet_schema(schema)?;
 
         for sort_col in output_ordering {
             let column_idx = schema
@@ -576,11 +577,20 @@ impl Sink {
             if interval::contains_interval(schema.field(column_idx).data_type()) {
                 break;
             }
+            // The metadata numbers leaf columns, so a column after a struct has a larger number than
+            // its Arrow index. Parquet defines no order for a nested column, which has no leaf of its own.
+            let Some(leaf_idx) = leaf_columns
+                .columns()
+                .iter()
+                .position(|column| column.path().parts() == [sort_col.name()])
+            else {
+                break;
+            };
 
             let descending = sort_col.direction() == SortDirection::Descending;
 
             sorting_columns.push(SortingColumn {
-                column_idx: i32::try_from(column_idx)
+                column_idx: i32::try_from(leaf_idx)
                     .map_err(|_| anyhow!("Column index out of range"))?,
                 descending,
                 nulls_first: sort_col.null_placement() == NullPlacement::First,
