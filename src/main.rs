@@ -1,11 +1,45 @@
+use std::{
+    backtrace::BacktraceStatus,
+    fmt::Write as _,
+    io::{self, Write as _},
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
 use anyhow::Result;
 use mimalloc::MiMalloc;
-use silk_chiffon::{Cli, Command};
+use silk_chiffon::{Cli, Command, Interrupted};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    let Err(error) = run() else {
+        return ExitCode::SUCCESS;
+    };
+    let interrupted = error.downcast_ref::<Interrupted>().or_else(|| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Interrupted>())
+    });
+    if let Some(&interrupted) = interrupted {
+        // Give stderr a chance to drain without letting it prevent exit by signal. A backtrace can take
+        // longer than that to format, and the message would be lost.
+        let (reported, done) = mpsc::channel();
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = writeln!(io::stderr().lock(), "Error: {}", report(&error));
+            let _ = reported.send(());
+        });
+        let _ = done.recv_timeout(Duration::from_millis(250));
+        interrupted.raise();
+    }
+    eprintln!("Error: {}{}", report(&error), backtrace(&error));
+    ExitCode::FAILURE
+}
+
+fn run() -> Result<()> {
     #[cfg(unix)]
     raise_open_file_limit();
 
@@ -24,6 +58,52 @@ fn main() -> Result<()> {
     let runtime = builder.build()?;
 
     runtime.block_on(cli.command.execute())
+}
+
+/// Formats an error as anyhow's `Debug` does, but without the backtrace, and without the causes whose
+/// message is already the end of the message before them.
+///
+/// DataFusion's errors, the local object store's, and others write their source's message into their
+/// own and still return the source, so anyhow would print it again.
+fn report(error: &anyhow::Error) -> String {
+    let mut report = error.to_string();
+    let mut causes = Vec::new();
+    let mut previous = report.clone();
+    for cause in error.chain().skip(1) {
+        let message = cause.to_string();
+        if !previous.ends_with(&message) {
+            causes.push(message.clone());
+        }
+        previous = message;
+    }
+    if let [cause] = causes.as_slice() {
+        write!(
+            report,
+            "\n\nCaused by:\n    {}",
+            cause.replace('\n', "\n    ")
+        )
+        .unwrap();
+    } else if !causes.is_empty() {
+        report.push_str("\n\nCaused by:");
+        for (number, cause) in causes.iter().enumerate() {
+            write!(
+                report,
+                "\n{number:>5}: {}",
+                cause.replace('\n', "\n       ")
+            )
+            .unwrap();
+        }
+    }
+    report
+}
+
+fn backtrace(error: &anyhow::Error) -> String {
+    let backtrace = error.backtrace();
+    if backtrace.status() == BacktraceStatus::Captured {
+        format!("\n\nStack backtrace:\n{backtrace}")
+    } else {
+        String::new()
+    }
 }
 
 /// Raises the soft limit on open files to the hard limit, leaving it as it is

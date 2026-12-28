@@ -49,12 +49,17 @@ mod error;
 pub mod gcs;
 mod handle;
 mod hash;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+mod http_client;
 mod input;
 pub mod local;
 mod location;
 mod output;
 mod pattern;
+#[cfg(any(feature = "gcs", feature = "s3"))]
+mod progress;
 mod registry;
+mod resume;
 mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -68,11 +73,11 @@ pub use backend::{
 };
 pub use error::StorageError;
 pub use handle::{InputHandle, OutputTarget, PreparedOutputTarget};
-pub use hash::{HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
+pub use hash::{GcsUploadInfo, HashAlgorithm, HashAlgorithms, ObjectDigests, UploadedObject};
 pub use input::InputObject;
-pub use location::{Location, LocationInput};
+pub use location::{Location, LocationInput, redact_passwords};
 pub use object_store::RetryConfig;
-pub use output::{ExistingOutput, OutputPreparation};
+pub use output::{ExistingOutput, GcsWriteCondition, OutputPreparation};
 pub use pattern::LocationPattern;
 pub use registry::{StorageRegistry, StorageRegistryBuilder, StorageRegistryError};
 pub use retry::RetryConfigurationError;

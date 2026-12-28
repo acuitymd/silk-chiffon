@@ -12,41 +12,63 @@ description = "Object storage integration for Silk Chiffon"
 
 [features]
 default = ["local-bare-paths"]
-gcs = ["dep:base64", "dep:http", "dep:http-body-util", "object_store/gcp"]
+gcs = [
+  "dep:async-stream",
+  "dep:base64",
+  "dep:googleapis-tonic-google-storage-v2",
+  "dep:tonic",
+  "http-client",
+  "object_store/gcp",
+]
+http-client = [
+  "dep:http",
+  "dep:http-body",
+  "dep:http-body-util",
+  "dep:hyper",
+  "dep:rand",
+  "dep:reqwest",
+]
 local = ["object_store/fs"]
 local-bare-paths = ["local"]
-s3 = ["object_store/aws"]
+s3 = ["http-client", "object_store/aws"]
 
 [dependencies]
 anyhow.workspace = true
+async-stream = { version = "0.3.6", optional = true }
 async-trait.workspace = true
-base64 = { version = "^0.22.1", optional = true }
+base64 = { version = "^0.23.1", optional = true }
 bytes = "^1.12.2"
 bytesize = "^2.7.0"
 clap.workspace = true
 crc32c = "^0.6.9"
 futures.workspace = true
 glob.workspace = true
-http = { version = "^1.5.0", optional = true }
+googleapis-tonic-google-storage-v2 = { version = "0.43.0", default-features = false, features = ["bytes", "hash-map"], optional = true }
+http = { version = "^1.6.0", optional = true }
+http-body = { version = "^1.1.0", optional = true }
 http-body-util = { version = "^0.1.5", optional = true }
 humantime.workspace = true
+hyper = { version = "^1.13.1", optional = true }
 md-5 = "^0.11.0"
 object_store = { workspace = true, features = ["cloud-base"] }
 parking_lot.workspace = true
+rand = { version = "^0.10.4", optional = true }
+reqwest = { version = "^0.13.5", default-features = false, features = ["rustls"], optional = true }
 sha1 = "^0.11.0"
-sha2 = "^0.11.2"
+sha2 = "^0.11.3"
 thiserror.workspace = true
-tokio = { version = "^1.54.1", features = ["fs", "rt", "sync"] }
+tokio = { version = "^1.54.1", features = ["fs", "macros", "net", "rt", "sync", "time"] }
 tokio-util.workspace = true
+tonic = { version = "^0.14.9", features = ["tls-aws-lc", "tls-webpki-roots"], optional = true }
 url.workspace = true
 
 [dev-dependencies]
-http = "^1.5.0"
+http = "^1.6.0"
 http-body-util = "^0.1.5"
-hyper = { version = "^1.13.0", features = ["http1", "server"] }
+hyper = { version = "^1.13.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "^0.1.21", features = ["tokio"] }
 tempfile = "^3.27.0"
-tokio = { version = "^1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "^1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints]
 workspace = true

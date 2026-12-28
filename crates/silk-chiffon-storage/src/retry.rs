@@ -20,7 +20,8 @@ pub(crate) struct RetryArgs {
     /// Maximum retries for one backend request.
     #[arg(long = "storage-max-retries", default_value_t = 10)]
     max_retries: usize,
-    /// Elapsed-time limit checked after each failed attempt, measured from the initial request.
+    /// Elapsed-time limit checked after each failed attempt, measured from the initial request. A download
+    /// that received at least 8 MiB since then continues with a new request and a new limit.
     #[arg(
         long = "storage-retry-timeout",
         default_value = "3m",

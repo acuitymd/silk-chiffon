@@ -129,7 +129,7 @@ pub enum ObjectUploadError {
     WriterAlreadyTaken { target: Url },
 }
 
-enum TerminalAction {
+pub(crate) enum TerminalAction {
     Complete,
     Abort,
 }
@@ -162,18 +162,12 @@ impl ActiveUpload {
     }
 
     async fn abort(mut self, target: &Url) -> Result<(), ObjectUploadError> {
-        self.cancellation.cancel();
-        let terminal_sent = self
-            .terminal
-            .take()
-            .expect("terminal action has not been sent")
-            .send(TerminalAction::Abort)
-            .is_ok();
-        self.join(target).await?;
-        if !terminal_sent {
+        self.request_abort();
+        // Cancellation can finish before the worker receives the abort message.
+        if self.join(target).await?.is_some() {
             return Err(ObjectUploadError::Abort {
                 target: target.clone(),
-                source: anyhow::anyhow!("upload task stopped before abort"),
+                source: anyhow::anyhow!("upload completed instead of aborting"),
             });
         }
         Ok(())
@@ -198,7 +192,7 @@ impl ActiveUpload {
 pub struct ObjectUpload {
     target: Url,
     settings: ObjectUploadSettings,
-    worker: Option<UploadWorker>,
+    worker: Option<UploadTransport>,
     active: Option<ActiveUpload>,
     direct_writer: Option<mpsc::Sender<Bytes>>,
 }
@@ -217,13 +211,44 @@ impl ObjectUpload {
     /// Creates an upload for one prepared output target.
     pub fn new(target: PreparedOutputTarget) -> Self {
         let hashes = target.hashes();
+        #[cfg(feature = "gcs")]
+        let (streaming, target) = {
+            let mut target = target;
+            (target.gcs_streaming.take(), target)
+        };
         let handle = target.into_handle();
         let target = handle.url().clone();
         let settings = handle.object_upload_context.settings;
+        #[cfg(feature = "gcs")]
+        let settings = if streaming.is_some() {
+            ObjectUploadSettings {
+                part_size: NonZeroUsize::new(crate::gcs::MAX_WRITE_CHUNK_BYTES)
+                    .expect("the GCS chunk limit is positive"),
+                ..settings
+            }
+        } else {
+            settings
+        };
         Self {
             target,
             settings,
-            worker: Some(UploadWorker::new(handle, hashes)),
+            worker: Some({
+                #[cfg(feature = "gcs")]
+                {
+                    match streaming {
+                        Some(stream) => UploadTransport::GcsStreaming(
+                            stream,
+                            hashes,
+                            Arc::clone(&handle.object_upload_context.part_permits),
+                        ),
+                        None => UploadTransport::ObjectStore(Box::new(UploadWorker::new(
+                            handle, hashes,
+                        ))),
+                    }
+                }
+                #[cfg(not(feature = "gcs"))]
+                UploadTransport::ObjectStore(Box::new(UploadWorker::new(handle, hashes)))
+            }),
             active: None,
             direct_writer: None,
         }
@@ -292,7 +317,13 @@ impl ObjectUpload {
     pub async fn complete(mut self) -> Result<UploadedObject, ObjectUploadError> {
         self.direct_writer.take();
         if let Some(worker) = self.worker.take() {
-            return worker.complete().await;
+            match worker {
+                UploadTransport::ObjectStore(worker) => return (*worker).complete().await,
+                #[cfg(feature = "gcs")]
+                streaming @ UploadTransport::GcsStreaming(..) => {
+                    drop(self.start_upload_task(streaming));
+                }
+            }
         }
         self.active
             .take()
@@ -304,8 +335,8 @@ impl ObjectUpload {
     /// Cancels in-flight work and awaits multipart cleanup.
     pub async fn abort(mut self) -> Result<(), ObjectUploadError> {
         self.direct_writer.take();
-        if let Some(mut worker) = self.worker.take() {
-            return worker.abort().await;
+        if self.worker.take().is_some() {
+            return Ok(());
         }
         self.active
             .take()
@@ -319,18 +350,35 @@ impl ObjectUpload {
             .worker
             .take()
             .expect("a writer can be created only once");
+        self.start_upload_task(worker)
+    }
+
+    fn start_upload_task(&mut self, worker: UploadTransport) -> mpsc::Sender<Bytes> {
         let (sender, receiver) = mpsc::channel(1);
         let (terminal, terminal_receiver) = oneshot::channel();
         let cancellation = CancellationToken::new();
         self.active = Some(ActiveUpload {
             terminal: Some(terminal),
             cancellation: cancellation.clone(),
-            task: tokio::spawn(run_upload(
-                worker,
-                receiver,
-                terminal_receiver,
-                cancellation,
-            )),
+            task: tokio::spawn(async move {
+                match worker {
+                    UploadTransport::ObjectStore(worker) => {
+                        run_upload(*worker, receiver, terminal_receiver, cancellation).await
+                    }
+                    #[cfg(feature = "gcs")]
+                    UploadTransport::GcsStreaming(stream, hashes, hash_slots) => {
+                        stream
+                            .run(
+                                hashes,
+                                hash_slots,
+                                receiver,
+                                terminal_receiver,
+                                cancellation,
+                            )
+                            .await
+                    }
+                }
+            }),
         });
         sender
     }
@@ -375,6 +423,16 @@ impl Write for BlockingObjectUploadWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+enum UploadTransport {
+    ObjectStore(Box<UploadWorker>),
+    #[cfg(feature = "gcs")]
+    GcsStreaming(
+        Box<crate::gcs::StreamingUpload>,
+        HashAlgorithms,
+        Arc<Semaphore>,
+    ),
 }
 
 async fn run_upload(
@@ -527,7 +585,11 @@ impl UploadWorker {
             );
             return put
                 .map_err(anyhow::Error::from)
-                .and_then(|_| described.map_err(anyhow::Error::from))
+                .and_then(|put| {
+                    described
+                        .map(|object| with_upload_info(object, put))
+                        .map_err(anyhow::Error::from)
+                })
                 .map_err(|source| ObjectUploadError::Complete {
                     target: self.target.clone(),
                     source,
@@ -556,8 +618,8 @@ impl UploadWorker {
             tokio::join!(multipart.join_parts(), hasher.finish(self.target.clone()));
         parts?;
         let object = described?;
-        multipart.complete().await?;
-        Ok(object)
+        let put = multipart.complete().await?;
+        Ok(with_upload_info(object, put))
     }
 
     async fn abort(&mut self) -> Result<(), ObjectUploadError> {
@@ -708,15 +770,25 @@ impl MultipartState {
         Ok(())
     }
 
-    async fn complete(&mut self) -> anyhow::Result<()> {
-        self.upload.complete().await?;
-        Ok(())
+    async fn complete(&mut self) -> anyhow::Result<object_store::PutResult> {
+        Ok(self.upload.complete().await?)
     }
 
     async fn abort(&mut self) -> anyhow::Result<()> {
         self.tasks.shutdown().await;
         self.upload.abort().await?;
         Ok(())
+    }
+}
+
+fn with_upload_info(object: UploadedObject, put: object_store::PutResult) -> UploadedObject {
+    if object.url().scheme() == "gs" {
+        object.with_gcs_info(crate::GcsUploadInfo {
+            generation: put.version,
+            etag: put.e_tag,
+        })
+    } else {
+        object
     }
 }
 
@@ -819,4 +891,25 @@ fn parse_part_size(input: &str) -> Result<NonZeroUsize, String> {
     let size =
         usize::try_from(bytes).map_err(|_| format!("upload part size is too large: {input}"))?;
     NonZeroUsize::new(size).ok_or_else(|| "upload part size must be at least 1 byte".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abort_succeeds_if_the_worker_already_cancelled() {
+        let (terminal, receiver) = oneshot::channel();
+        drop(receiver);
+        let active = ActiveUpload {
+            terminal: Some(terminal),
+            cancellation: CancellationToken::new(),
+            task: tokio::spawn(async { Ok(None) }),
+        };
+
+        active
+            .abort(&Url::parse("gs://test-bucket/output.parquet").unwrap())
+            .await
+            .unwrap();
+    }
 }

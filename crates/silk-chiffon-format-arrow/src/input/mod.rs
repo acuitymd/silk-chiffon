@@ -23,7 +23,10 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::apply_expression_roots;
 use datafusion::{
     catalog::{Session, TableProvider},
-    common::{ColumnStatistics, Statistics, internal_datafusion_err, stats::Precision},
+    common::{
+        ColumnStatistics, Statistics, internal_datafusion_err, stats::Precision,
+        utils::memory::get_record_batch_memory_size,
+    },
     datasource::{
         file_format::{FileFormat, FileMeta, file_compression_type::FileCompressionType},
         listing::PartitionedFile,
@@ -522,7 +525,7 @@ async fn open_file(
             if let Some(batch) = decoder.read_record_batch(&block, &Buffer::from(bytes))? {
                 reservation.try_resize(
                     dictionary_bytes
-                        .checked_add(batch.get_array_memory_size())
+                        .checked_add(get_record_batch_memory_size(&batch))
                         .ok_or_else(|| internal_datafusion_err!("Arrow IPC batch size overflows"))?,
                 )?;
                 yield batch;
@@ -577,7 +580,7 @@ async fn open_stream(
                     reservation.try_resize(
                         reservation
                             .size()
-                            .checked_add(batch.get_array_memory_size())
+                            .checked_add(get_record_batch_memory_size(&batch))
                             .ok_or_else(|| internal_datafusion_err!("Arrow IPC stream batch size overflows"))?,
                     )?;
                     yield batch;
@@ -830,7 +833,7 @@ async fn sample_statistics(
                     reservation.try_resize(
                         reservation
                             .size()
-                            .checked_add(batch.get_array_memory_size())
+                            .checked_add(get_record_batch_memory_size(&batch))
                             .context("Arrow sample reservation size overflow")?,
                     )?;
                     let target_reached =
@@ -868,7 +871,7 @@ async fn sample_statistics(
                         reservation.try_resize(
                             reservation
                                 .size()
-                                .checked_add(batch.get_array_memory_size())
+                                .checked_add(get_record_batch_memory_size(&batch))
                                 .context("Arrow sample reservation size overflow")?,
                         )?;
                         record_sample(&batch, &mut rows, &mut decoded_bytes, &mut column_bytes)?;
@@ -1117,7 +1120,7 @@ mod tests {
     use std::{io, sync::Mutex as StdMutex};
 
     use arrow::{
-        array::{Array, NullArray, StringArray, StringDictionaryBuilder},
+        array::{Array, ArrayRef, Int64Array, NullArray, StringArray, StringDictionaryBuilder},
         datatypes::{DataType, Field, Int32Type, Schema},
         ipc::writer::FileWriter,
     };
@@ -1800,6 +1803,59 @@ mod tests {
                 "wrong row count for {variant:?}"
             );
             assert!(matches!(statistics.total_byte_size, Precision::Exact(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_columns_of_a_batch_share_the_memory_of_its_message() {
+        let columns = (0..200).map(|index| {
+            let values = Arc::new(Int64Array::from(vec![index; 1000])) as ArrayRef;
+            (format!("column_{index}"), values)
+        });
+        let input = RecordBatch::try_from_iter(columns).unwrap();
+        let schema = input.schema();
+        let mut file_bytes = Vec::new();
+        let mut writer = FileWriter::try_new(&mut file_bytes, schema.as_ref()).unwrap();
+        writer.write(&input).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let mut stream_bytes = Vec::new();
+        let mut writer =
+            arrow::ipc::writer::StreamWriter::try_new(&mut stream_bytes, schema.as_ref()).unwrap();
+        writer.write(&input).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        for (variant, location, bytes) in [
+            (IpcVariant::File, "wide-file.arrow", file_bytes),
+            (IpcVariant::Stream, "wide-stream.arrow", stream_bytes),
+        ] {
+            // the message and the batch that was decoded from it, and the layout of the file
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes.len() * 3));
+            let (store, meta) = stored_bytes(location, bytes).await;
+            let file = PartitionedFile::new_from_meta(meta.clone());
+            sample_statistics(
+                variant,
+                &store,
+                &file,
+                &schema,
+                meta.size,
+                true,
+                Arc::clone(&pool),
+            )
+            .await
+            .unwrap();
+
+            let (location, schema) = (location.to_owned(), Arc::clone(&schema));
+            let batches = match variant {
+                IpcVariant::File => {
+                    let layouts = Arc::new(ActiveFileLayouts::default());
+                    open_file(store, file, location, None, schema, layouts, pool).await
+                }
+                IpcVariant::Stream => open_stream(store, file, location, None, schema, pool).await,
+            };
+            let batches = batches.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(batches, std::slice::from_ref(&input), "{variant:?}");
         }
     }
 

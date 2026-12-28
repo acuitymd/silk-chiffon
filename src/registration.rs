@@ -51,14 +51,12 @@ pub(crate) fn storage_registry() -> StorageRegistry {
 
 /// Builds the executable's feature-selected service inputs.
 pub(crate) fn service_input_definitions() -> Vec<ServiceInputDefinition> {
-    #[cfg(feature = "bigquery")]
-    {
-        vec![silk_chiffon_input_bigquery::definition()]
-    }
-    #[cfg(not(feature = "bigquery"))]
-    {
-        Vec::new()
-    }
+    vec![
+        #[cfg(feature = "bigquery")]
+        silk_chiffon_input_bigquery::definition(),
+        #[cfg(feature = "postgres")]
+        silk_chiffon_input_postgres::definition(),
+    ]
 }
 
 pub(crate) enum InputSchemeOwner {

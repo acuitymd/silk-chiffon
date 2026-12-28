@@ -2,7 +2,10 @@
 
 use glob::Pattern;
 
-use crate::{Location, LocationInput, StorageError, location::scheme_like_prefix};
+use crate::{
+    Location, LocationInput, StorageError,
+    location::{redact_passwords, scheme_like_prefix},
+};
 
 /// One parsed exact location or object-path glob.
 ///
@@ -44,7 +47,7 @@ impl LocationPattern {
         }
 
         if glob_before_url_separator(input) {
-            return Err(StorageError::PatternOutsideUrlPath(input.to_owned()));
+            return Err(StorageError::PatternOutsideUrlPath(redact_passwords(input)));
         }
 
         match scheme_like_prefix(input)? {
@@ -52,7 +55,7 @@ impl LocationPattern {
             None if has_active_glob(input) => {
                 validate_recursive_globs(input, input)?;
                 Pattern::new(input).map_err(|source| StorageError::InvalidLocationPattern {
-                    input: input.to_owned(),
+                    input: redact_passwords(input),
                     source,
                 })?;
                 Ok(Self {
@@ -79,24 +82,25 @@ impl LocationPattern {
             return Err(StorageError::EmptyLocation);
         }
         if glob_before_url_separator(input) {
-            return Err(StorageError::PatternOutsideUrlPath(input.to_owned()));
+            return Err(StorageError::PatternOutsideUrlPath(redact_passwords(input)));
         }
 
         let scheme = scheme_like_prefix(input)?
-            .ok_or_else(|| StorageError::UrlSchemeRequired(input.to_owned()))?;
-        let after_scheme = input.strip_prefix(&format!("{scheme}://")).ok_or_else(|| {
-            StorageError::NonCanonicalStorageUrl {
-                scheme: scheme.to_ascii_lowercase(),
-                input: input.to_owned(),
-            }
-        })?;
+            .ok_or_else(|| StorageError::UrlSchemeRequired(redact_passwords(input)))?;
+        let normalized_scheme = scheme.to_ascii_lowercase();
+        let Some(after_scheme) = input.strip_prefix(&format!("{normalized_scheme}://")) else {
+            return Err(StorageError::NonCanonicalStorageUrl {
+                scheme: normalized_scheme,
+                input: redact_passwords(input),
+            });
+        };
         let path_start = after_scheme.find('/');
         let authority = path_start.map_or(after_scheme, |index| &after_scheme[..index]);
         if authority.bytes().any(|byte| matches!(byte, b'*' | b'?'))
             || ((authority.contains('[') || authority.contains(']'))
                 && url::Url::parse(&format!("{scheme}://{authority}/")).is_err())
         {
-            return Err(StorageError::PatternOutsideUrlPath(input.to_owned()));
+            return Err(StorageError::PatternOutsideUrlPath(redact_passwords(input)));
         }
 
         let (before_query, query) = match input.split_once("??") {
@@ -110,7 +114,7 @@ impl LocationPattern {
             .strip_prefix('/')
             .unwrap_or("");
         if raw_path.contains('#') || query.is_some_and(|query| query.contains('#')) {
-            return Err(StorageError::FragmentNotSupported(input.to_owned()));
+            return Err(StorageError::FragmentNotSupported(redact_passwords(input)));
         }
 
         validate_recursive_globs(raw_path, input)?;
@@ -126,7 +130,7 @@ impl LocationPattern {
         let literal_prefix = decoded_literal_prefix(raw_path, input)?;
         let matcher = Pattern::new(&matcher_source).map_err(|source| {
             StorageError::InvalidLocationPattern {
-                input: input.to_owned(),
+                input: redact_passwords(input),
                 source,
             }
         })?;
@@ -232,7 +236,7 @@ fn validate_recursive_globs(path: &str, input: &str) -> Result<(), StorageError>
         .any(|segment| segment.contains("**") && segment != "**")
     {
         return Err(StorageError::InvalidLocationPattern {
-            input: input.to_owned(),
+            input: redact_passwords(input),
             source: glob::PatternError {
                 pos: path.find("**").unwrap_or_default(),
                 msg: "recursive ** must occupy a complete path segment",
@@ -277,14 +281,16 @@ fn decoded_matcher(raw_path: &str, input: &str) -> Result<String, StorageError> 
                 index += 3;
             }
             if start == index {
-                return Err(StorageError::InvalidPercentEncoding(input.to_owned()));
+                return Err(StorageError::InvalidPercentEncoding(redact_passwords(
+                    input,
+                )));
             }
             let mut decoded = Vec::with_capacity((index - start) / 3);
             for &[_, high, low] in bytes[start..index].as_chunks::<3>().0 {
                 decoded.push(hex_value(high) * 16 + hex_value(low));
             }
             let decoded = std::str::from_utf8(&decoded)
-                .map_err(|_| StorageError::InvalidPercentEncoding(input.to_owned()))?;
+                .map_err(|_| StorageError::InvalidPercentEncoding(redact_passwords(input)))?;
             matcher.push_str(&Pattern::escape(decoded));
             continue;
         }

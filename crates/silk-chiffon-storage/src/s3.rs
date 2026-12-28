@@ -9,6 +9,7 @@ use url::Url;
 use crate::{
     RetryConfig, StorageAccess, StorageBackend, StorageBackendBuildError,
     cloud::{endpoint_string, parse_endpoint, parse_positive_duration, validate_bucket_location},
+    http_client::StorageConnector,
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -48,7 +49,7 @@ struct S3Args {
     /// Send unsigned requests without discovering credentials.
     #[arg(id = "s3-storage-anonymous", long = "s3-anonymous")]
     anonymous: bool,
-    /// Limit each S3 HTTP request.
+    /// Limit how long S3 can be unresponsive during a request. The default is 30s.
     #[arg(
         id = "s3-storage-request-timeout",
         long = "s3-request-timeout",
@@ -91,7 +92,9 @@ fn create_object_store(
     let bucket = store_url
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("S3 URL requires a bucket"))?;
-    let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    let mut builder = AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_http_connector(StorageConnector);
 
     if let Some(region) = &settings.region {
         builder = builder.with_region(region);

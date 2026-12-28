@@ -2,6 +2,7 @@
 
 mod config;
 mod error;
+mod farm_fingerprint;
 mod input;
 mod memory_pool;
 mod sort;
@@ -240,10 +241,9 @@ impl Pipeline {
             runtime = runtime.with_max_spill_merge_fan_in(fan_in);
         }
         let runtime = runtime.build()?;
-        Ok(SessionContext::new_with_config_rt(
-            config,
-            Arc::new(runtime),
-        ))
+        let session = SessionContext::new_with_config_rt(config, Arc::new(runtime));
+        session.register_udf(farm_fingerprint::farm_fingerprint_udf());
+        Ok(session)
     }
 
     /// Builds, validates, and retains the final physical plan.

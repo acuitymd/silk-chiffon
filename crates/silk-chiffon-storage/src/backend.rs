@@ -55,6 +55,10 @@ pub type ObjectStoreCreatorFn<T> = fn(
     retry: Option<&RetryConfig>,
 ) -> anyhow::Result<Arc<dyn ObjectStore>>;
 
+#[cfg(feature = "gcs")]
+type GcsStreamingTargetFn<T> =
+    fn(&OutputTarget, crate::GcsWriteCondition, &T) -> anyhow::Result<crate::gcs::StreamingUpload>;
+
 /// Performs backend-specific work before a prepared output handle is opened by a format.
 pub type PrepareOutputTargetFn<T> =
     for<'a> fn(
@@ -204,6 +208,8 @@ pub struct StorageBackendBuilder<T> {
     location_validator: Option<LocationValidator<T>>,
     object_store_creator: Option<ObjectStoreCreatorFn<T>>,
     prepare_output_target: PrepareOutputTargetFn<T>,
+    #[cfg(feature = "gcs")]
+    gcs_streaming_target: Option<GcsStreamingTargetFn<T>>,
     uses_shared_retries: bool,
     augment_args: fn(Command) -> Command,
     parse_args: fn(&ArgMatches) -> Result<T, clap::Error>,
@@ -223,6 +229,8 @@ impl<T> StorageBackendBuilder<T> {
             location_validator: None,
             object_store_creator: None,
             prepare_output_target: prepare_output_target_without_backend_work::<T>,
+            #[cfg(feature = "gcs")]
+            gcs_streaming_target: None,
             uses_shared_retries: false,
             augment_args,
             parse_args,
@@ -286,6 +294,12 @@ impl<T> StorageBackendBuilder<T> {
     /// Sets the backend callback run after generic output policy and before sink opening.
     pub fn prepare_output_target(mut self, callback: PrepareOutputTargetFn<T>) -> Self {
         self.prepare_output_target = callback;
+        self
+    }
+
+    #[cfg(feature = "gcs")]
+    pub(crate) fn gcs_streaming_target(mut self, callback: GcsStreamingTargetFn<T>) -> Self {
+        self.gcs_streaming_target = Some(callback);
         self
     }
 
@@ -354,6 +368,8 @@ impl<T> StorageBackendBuilder<T> {
                 location_validator,
                 object_store_creator,
                 prepare_output_target: self.prepare_output_target,
+                #[cfg(feature = "gcs")]
+                gcs_streaming_target: self.gcs_streaming_target,
                 uses_shared_retries: self.uses_shared_retries,
                 cli_argument_keys: cli_argument_keys.into_boxed_slice(),
                 augment_args: self.augment_args,

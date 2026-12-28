@@ -1,6 +1,14 @@
 //! Google Cloud Storage backend for canonical `gs://` locations.
 
-use std::{sync::Arc, time::Duration};
+mod streaming;
+
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use streaming::StreamingClient;
+pub(crate) use streaming::{MAX_WRITE_CHUNK_BYTES, StreamingUpload};
 
 use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -10,21 +18,20 @@ use http::{HeaderName, HeaderValue, Method};
 use http_body_util::BodyExt;
 use object_store::{
     ClientConfigKey, ClientOptions, ObjectStore, PutPayload, StaticCredentialProvider,
-    client::{
-        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
-        ReqwestConnector,
-    },
-    gcp::{GcpCredential, GoogleCloudStorageBuilder},
+    client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService},
+    gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey},
 };
 use url::Url;
 
 use crate::{
-    RetryConfig, StorageAccess, StorageBackend, StorageBackendBuildError,
+    GcsWriteCondition, OutputTarget, RetryConfig, StorageAccess, StorageBackend,
+    StorageBackendBuildError,
     cloud::{endpoint_string, parse_endpoint, parse_positive_duration, validate_bucket_location},
+    http_client::StorageConnector,
 };
 
 /// Non-secret Google Cloud Storage settings for one command invocation.
-#[derive(Args, Clone, Debug, Default)]
+#[derive(Args, Default)]
 #[group(id = "gcs-storage-args")]
 struct GcsArgs {
     /// Override the Google Cloud Storage API endpoint.
@@ -35,10 +42,19 @@ struct GcsArgs {
         value_parser = parse_endpoint
     )]
     endpoint: Option<Url>,
+    /// Override the GCS gRPC endpoint used for streaming uploads.
+    #[arg(
+        id = "gcs-storage-grpc-endpoint",
+        long = "gcs-grpc-endpoint",
+        value_name = "URL",
+        value_parser = parse_endpoint
+    )]
+    grpc_endpoint: Option<Url>,
     /// Send unsigned requests without discovering credentials.
     #[arg(id = "gcs-storage-anonymous", long = "gcs-anonymous")]
     anonymous: bool,
-    /// Limit each Google Cloud Storage HTTP request.
+    /// Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for
+    /// a streaming upload.
     #[arg(
         id = "gcs-storage-request-timeout",
         long = "gcs-request-timeout",
@@ -46,6 +62,8 @@ struct GcsArgs {
         value_parser = parse_positive_duration
     )]
     request_timeout: Option<Duration>,
+    #[arg(skip)]
+    streaming_client: OnceLock<StreamingClient>,
 }
 
 /// Builds the feature-selected Google Cloud Storage backend.
@@ -65,6 +83,7 @@ pub fn backend() -> Result<StorageBackend, StorageBackendBuildError> {
         .access(StorageAccess::ReadWrite)
         .location_validator(validate_location)
         .object_store_creator(create_object_store)
+        .gcs_streaming_target(prepare_streaming_upload)
         .shared_retries()
         .build()
 }
@@ -78,6 +97,14 @@ fn create_object_store(
     settings: &GcsArgs,
     retry: Option<&RetryConfig>,
 ) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    Ok(Arc::new(build_store(store_url, settings, retry)?))
+}
+
+fn build_store(
+    store_url: &Url,
+    settings: &GcsArgs,
+    retry: Option<&RetryConfig>,
+) -> anyhow::Result<GoogleCloudStorage> {
     let bucket = store_url
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("Google Cloud Storage URL requires a bucket"))?;
@@ -105,7 +132,40 @@ fn create_object_store(
         builder = builder.with_retry(retry.clone());
     }
 
-    Ok(Arc::new(builder.build()?))
+    Ok(builder.build()?)
+}
+
+fn prepare_streaming_upload(
+    target: &OutputTarget,
+    condition: GcsWriteCondition,
+    settings: &GcsArgs,
+) -> anyhow::Result<StreamingUpload> {
+    let client = if let Some(client) = settings.streaming_client.get() {
+        client
+    } else {
+        let endpoint = match &settings.grpc_endpoint {
+            Some(endpoint) => endpoint_string(endpoint),
+            None if settings.endpoint.is_some()
+                || GoogleCloudStorageBuilder::from_env()
+                    .get_config_value(&GoogleConfigKey::BaseUrl)
+                    .is_some() =>
+            {
+                anyhow::bail!(
+                    "The HTTP endpoint override does not apply to gRPC. Set --gcs-grpc-endpoint for streaming uploads"
+                )
+            }
+            None => "https://storage.googleapis.com".to_owned(),
+        };
+        let credentials = if settings.anonymous {
+            None
+        } else {
+            let store = build_store(target.store_url(), settings, None)?;
+            Some(Arc::clone(store.credentials()))
+        };
+        let client = StreamingClient::new(endpoint, credentials, settings.request_timeout)?;
+        settings.streaming_client.get_or_init(|| client)
+    };
+    StreamingUpload::new(client.clone(), target, condition)
 }
 
 const GOOG_HASH: HeaderName = HeaderName::from_static("x-goog-hash");
@@ -119,7 +179,7 @@ const GOOG_COPY_SOURCE: HeaderName = HeaderName::from_static("x-goog-copy-source
 /// bytes on the wire; this check also covers the HTTP stack after the checksum and Cloud
 /// Storage's side before the bytes are stored.
 #[derive(Debug, Default)]
-struct UploadChecksumConnector(ReqwestConnector);
+struct UploadChecksumConnector(StorageConnector);
 
 impl HttpConnector for UploadChecksumConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {

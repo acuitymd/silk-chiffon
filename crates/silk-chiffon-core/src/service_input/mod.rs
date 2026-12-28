@@ -25,6 +25,7 @@ use anyhow::Result;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use datafusion::{catalog::TableProvider, prelude::SessionContext};
 use futures::future::BoxFuture;
+use silk_chiffon_storage::redact_passwords;
 use thiserror::Error;
 
 /// Creates one logical input provider from a raw exact reference, the shared session, and typed
@@ -182,13 +183,16 @@ impl ServiceInputBinding {
             .await
             .map_err(|source| ServiceInputProviderError {
                 service: self.name,
-                reference: reference.to_owned(),
+                reference: redact_passwords(reference),
                 source,
             })
     }
 }
 
 /// Failure while one bound service input creates its logical provider.
+///
+/// The message contains the reference with passwords redacted, then the connector's own error. The
+/// connector must keep passwords out of that error.
 #[derive(Debug, Error)]
 #[error("service input {service:?} failed to create a provider for {reference:?}: {source}")]
 pub struct ServiceInputProviderError {

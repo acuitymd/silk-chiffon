@@ -221,6 +221,16 @@ fn registered_arguments_are_present_in_help_and_completions() {
     }
     #[cfg(not(feature = "bigquery"))]
     assert!(!help.contains("--bqs-"));
+    #[cfg(feature = "postgres")]
+    for option in [
+        "--postgres-query",
+        "--postgres-max-connections",
+        "--postgres-enable-row-security",
+    ] {
+        assert!(help.contains(option));
+    }
+    #[cfg(not(feature = "postgres"))]
+    assert!(!help.contains("--postgres-"));
 
     let mut completions = Vec::new();
     clap_complete::generate(
@@ -247,6 +257,46 @@ fn registered_arguments_are_present_in_help_and_completions() {
     assert!(completions.contains("--bqs-session-project"));
     #[cfg(not(feature = "bigquery"))]
     assert!(!completions.contains("--bqs-"));
+    #[cfg(feature = "postgres")]
+    assert!(completions.contains("--postgres-query"));
+    #[cfg(not(feature = "postgres"))]
+    assert!(!completions.contains("--postgres-"));
+}
+
+#[cfg(feature = "local-bare-paths")]
+#[tokio::test]
+async fn errors_do_not_print_the_password_of_a_url() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let input = temp_dir.path().join("input.parquet");
+    let batch = TestBatch::simple_with(&[1], &["a"]);
+    TestFile::write_parquet_batch(&input, &batch);
+    let input = input.to_str().unwrap();
+
+    for url in [
+        "postgres://reader:secret@db.example.com/sales/public/orders",
+        "POSTGRES://reader:secret@db.example.com/sales/public/orders",
+        "POSTGRES://db.example.com/sales/public/orders?password=secret",
+        "postgres://db.example.com/sales/public/orders?PASSWORD=secret",
+        // not a valid URL, because the port is too large
+        "postgres://reader:secret@db.example.com:99999/sales/public/orders",
+    ] {
+        for arguments in [
+            vec!["detect", url],
+            vec!["inspect", "parquet", url],
+            vec!["transform", "--from", url, "--to", "output.arrow"],
+            vec!["transform", "--from-pattern", url, "--to", "output.arrow"],
+            vec!["transform", "--from", input, "--to", url],
+            vec!["transform", "--from", input, "--to-many", url, "--by", "id"],
+        ] {
+            let command = ["silk-chiffon"].iter().chain(&arguments);
+            let error = match Cli::try_parse_from(command) {
+                Ok(cli) => cli.command.execute().await.unwrap_err(),
+                Err(error) => error.into(),
+            };
+            let printed = format!("{error}\n{error:?}\n{error:#?}");
+            assert!(!printed.contains("secret"), "{arguments:?}: {printed}");
+        }
+    }
 }
 
 #[cfg(feature = "local-bare-paths")]

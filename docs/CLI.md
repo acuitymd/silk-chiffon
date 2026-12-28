@@ -73,12 +73,16 @@ Examples:
 - `-e`, `--exclude-columns <EXCLUDE_COLUMNS>` — Names of columns to exclude from the output
 - `-q`, `--query <QUERY>` — SQL query to apply to the data. The input data is available as table 'data'.
 
+  farm_fingerprint(value) hashes a string or binary value to the same signed
+  64-bit integer as BigQuery's FARM_FINGERPRINT. A NULL input returns NULL.
+
   Examples:
 
       --query "SELECT * FROM data WHERE status = 'active'"
       --query "SELECT id, name, amount FROM data"
       --query "SELECT region, SUM(amount) FROM data GROUP BY region"
       --query "SELECT *, amount * 1.1 as adjusted FROM data"
+      --query "SELECT farm_fingerprint(order_id) AS fingerprint FROM data"
 - `-s`, `--sort-by <SORT_BY>` — Sort the data by one or more columns before writing.
 
   Format: A comma-separated list like `col_a,col_b:desc,col_c`.
@@ -202,6 +206,7 @@ Examples:
   - `json`:
     Structured JSON selected by the host CLI
 
+- `--list-gcs-uploads` — List completed GCS outputs with their generation and ETag when GCS returned them
 - `--list-schema` — List the schema shared by the output files
 - `--list-outputs-file <LIST_OUTPUTS_FILE>` — Write the requested listings to a file instead of stdout.
 
@@ -223,6 +228,8 @@ Examples:
 - `--create-dirs` — Create file-output directories as needed
 
   Default value: `true`
+- `--gcs-stream-upload` — Upload GCS outputs in one stream per object. Without --overwrite, create only
+- `--gcs-if-generation-match <GENERATION>` — Stream to a single GCS target, replacing only the given generation (0 means create only)
 - `--overwrite` — Overwrite existing file outputs
 - `--object-store-upload-part-size <PART_SIZE>` — Adaptive single-put threshold and multipart part size
 
@@ -233,7 +240,7 @@ Examples:
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -246,8 +253,9 @@ Examples:
 
   Default value: `2`
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
+- `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -255,7 +263,7 @@ Examples:
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 - `--arrow-compression <ARROW_COMPRESSION>` — Arrow IPC compression codec
 
   Default value: `none`
@@ -578,10 +586,10 @@ Examples:
 
   Possible values: `micros`, `nanos`, `picos`
 
-- `--bqs-read-idle-timeout <DURATION>` — Reconnect when an active ReadRows network wait remains idle this long
+- `--bqs-read-idle-timeout <DURATION>` — Reconnect when a ReadRows stream delivers no bytes for this long while a reader waits for it
 
   Default value: `60s`
-- `--bqs-read-retry-window <DURATION>` — Limit cumulative retry time for one ReadRows stream
+- `--bqs-read-retry-window <DURATION>` — Limit how long one ReadRows stream can keep failing, measured from the first failure after its last accepted rows
 
   Default value: `24h`
 - `--bqs-read-retry-initial-backoff <DURATION>` — Set the first ReadRows retry backoff
@@ -590,6 +598,19 @@ Examples:
 - `--bqs-read-retry-max-backoff <DURATION>` — Cap ReadRows retry backoff
 
   Default value: `60s`
+- `--postgres-query <SQL>` — Read the result of this Postgres query instead of a table.
+
+  The server runs the query, which must be one Postgres SQL statement that returns rows. Every Postgres --from must name only a database, as in postgres://host/database, and the query runs against each one. --query runs afterward, over the combined results.
+- `--postgres-max-connections <COUNT>` — Limit the Postgres connections of the command.
+
+  The limit covers all tables and servers together. Every --from gets one connection, even if that exceeds the limit, and one more for each additional time that --query reads it, for example to join it with itself.
+
+  The other connections split tables and materialized views of more than 1,000 pages, usually about 8 MB. Views, partitioned tables, and --postgres-query are not split, and neither is a table if Postgres uses an index to find the rows that --query selects.
+
+  Default value: `4`
+- `--postgres-enable-row-security` — Read only the rows that row-level security policies allow.
+
+  Without this flag, a read that a policy would filter is an error, so that missing rows do not go unnoticed.
 
 ## `silk-chiffon detect`
 
@@ -624,7 +645,7 @@ Detect the format of an input
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -637,8 +658,9 @@ Detect the format of an input
 
   Default value: `2`
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
+- `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -646,7 +668,7 @@ Detect the format of an input
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect`
 
@@ -703,7 +725,7 @@ Inspect arrow file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -716,8 +738,9 @@ Inspect arrow file metadata and structure
 
   Default value: `2`
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
+- `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -725,7 +748,7 @@ Inspect arrow file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect parquet`
 
@@ -764,7 +787,7 @@ Inspect parquet file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -777,8 +800,9 @@ Inspect parquet file metadata and structure
 
   Default value: `2`
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
+- `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -786,7 +810,7 @@ Inspect parquet file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon inspect vortex`
 
@@ -824,7 +848,7 @@ Inspect vortex file metadata and structure
 - `--storage-max-retries <MAX_RETRIES>` — Maximum retries for one backend request
 
   Default value: `10`
-- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request
+- `--storage-retry-timeout <RETRY_TIMEOUT>` — Elapsed-time limit checked after each failed attempt, measured from the initial request. A download that received at least 8 MiB since then continues with a new request and a new limit
 
   Default value: `3m`
 - `--storage-initial-backoff <INITIAL_BACKOFF>` — First delay before a retry
@@ -837,8 +861,9 @@ Inspect vortex file metadata and structure
 
   Default value: `2`
 - `--gcs-endpoint <URL>` — Override the Google Cloud Storage API endpoint
+- `--gcs-grpc-endpoint <URL>` — Override the GCS gRPC endpoint used for streaming uploads
 - `--gcs-anonymous` — Send unsigned requests without discovering credentials
-- `--gcs-request-timeout <DURATION>` — Limit each Google Cloud Storage HTTP request
+- `--gcs-request-timeout <DURATION>` — Limit how long Google Cloud Storage can be unresponsive during a request. The default is 30s, or 3m for a streaming upload
 - `--s3-region <REGION>` — Override the region discovered from the AWS environment
 - `--s3-endpoint <URL>` — Override the S3 API endpoint for an S3-compatible service
 - `--s3-addressing-style <STYLE>` — Select path-style or virtual-hosted-style S3 requests
@@ -846,7 +871,7 @@ Inspect vortex file metadata and structure
   Possible values: `path`, `virtual`
 
 - `--s3-anonymous` — Send unsigned requests without discovering credentials
-- `--s3-request-timeout <DURATION>` — Limit each S3 HTTP request
+- `--s3-request-timeout <DURATION>` — Limit how long S3 can be unresponsive during a request. The default is 30s
 
 ## `silk-chiffon completions`
 

@@ -18,8 +18,8 @@ use silk_chiffon_core::{
     DataSink, SinkBinding, SinkBindingConfig, SinkCompletion, TransformBinding, TransformBindings,
 };
 use silk_chiffon_storage::{
-    ExistingOutput, HashAlgorithms, LocationInput, OutputPreparation, PreparedOutputTarget,
-    StorageSession, UploadedObject,
+    LocationInput, OutputPreparation, PreparedOutputTarget, StorageSession, UploadedObject,
+    redact_passwords,
 };
 use tokio::task::JoinSet;
 
@@ -37,9 +37,7 @@ pub(super) enum FileOutputRequest {
     Exact {
         target: String,
         exclude_columns: Vec<String>,
-        create_dirs: bool,
-        overwrite: bool,
-        hashes: HashAlgorithms,
+        preparation: OutputPreparation,
     },
     Template {
         pattern: String,
@@ -48,9 +46,7 @@ pub(super) enum FileOutputRequest {
         max_open_partitions: Option<usize>,
         memory_budget: usize,
         exclude_columns: Vec<String>,
-        create_dirs: bool,
-        overwrite: bool,
-        hashes: HashAlgorithms,
+        preparation: OutputPreparation,
     },
 }
 
@@ -84,19 +80,16 @@ impl<'a> FileOutputBinder<'a> {
             FileOutputRequest::Exact {
                 target: reference,
                 exclude_columns,
-                create_dirs,
-                overwrite,
-                hashes,
+                preparation,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
-                let location = LocationInput::parse(&reference)
-                    .with_context(|| format!("while parsing exact file output {reference:?}"))?;
+                let location = LocationInput::parse(&reference).with_context(|| {
+                    let reference = redact_passwords(&reference);
+                    format!("while parsing exact file output {reference:?}")
+                })?;
                 let target = self
                     .storage
-                    .prepare_output_target(
-                        &location,
-                        &output_preparation(overwrite, create_dirs, hashes),
-                    )
+                    .prepare_output_target(&location, &preparation)
                     .await
                     .with_context(|| format!("while preparing exact file output {reference:?}"))?;
                 let format = self.format_for_target(&target, &reference)?;
@@ -118,9 +111,7 @@ impl<'a> FileOutputBinder<'a> {
                 max_open_partitions,
                 memory_budget,
                 exclude_columns,
-                create_dirs,
-                overwrite,
-                hashes,
+                preparation,
             } => {
                 validate_excluded_columns(output_schema, &exclude_columns)?;
                 validate_partition_columns_primitive(output_schema, &partition_fields)?;
@@ -130,8 +121,10 @@ impl<'a> FileOutputBinder<'a> {
                     );
                 }
 
-                let template = OutputTargetTemplate::new(pattern.clone())
-                    .with_context(|| format!("invalid file output template {pattern:?}"))?;
+                let template = OutputTargetTemplate::new(pattern.clone()).with_context(|| {
+                    let pattern = redact_passwords(&pattern);
+                    format!("invalid file output template {pattern:?}")
+                })?;
                 let mut referenced_fields = template
                     .referenced_fields()
                     .with_context(|| format!("invalid file output template {pattern:?}"))?;
@@ -170,7 +163,7 @@ impl<'a> FileOutputBinder<'a> {
                         partition_fields,
                         template,
                         exclude_columns,
-                        preparation: output_preparation(overwrite, create_dirs, hashes),
+                        preparation,
                     },
                     strategy,
                     max_open,
@@ -359,9 +352,8 @@ impl fmt::Display for FileOutputFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "file output failed after {} completed output(s): {:#}",
-            self.report.outputs().len(),
-            self.primary
+            "file output failed after {} completed output(s)",
+            self.report.outputs().len()
         )
     }
 }
@@ -827,35 +819,22 @@ impl PartitionProjection {
     }
 }
 
-fn output_preparation(
-    overwrite: bool,
-    create_dirs: bool,
-    hashes: HashAlgorithms,
-) -> OutputPreparation {
-    OutputPreparation::new(
-        if overwrite {
-            ExistingOutput::Allow
-        } else {
-            ExistingOutput::RejectIfObserved
-        },
-        create_dirs,
-    )
-    .with_hashes(hashes)
-}
-
 fn completed_output(
     completion: &SinkCompletion,
     partition_fields: Vec<report::PartitionFieldValue>,
 ) -> CompletedFileOutput {
     let objects = completion.durable_objects();
-    // A digest describes one object, and every file format writes exactly one per output.
-    let hashes = match objects {
-        [object] => object
-            .digests()
-            .iter()
-            .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
-            .collect(),
-        _ => BTreeMap::new(),
+    // The report has one metadata field per output entry, so it needs one unambiguous object.
+    let (hashes, gcs) = match objects {
+        [object] => (
+            object
+                .digests()
+                .iter()
+                .map(|(algorithm, digest)| (algorithm.name(), digest.to_owned()))
+                .collect(),
+            object.gcs_info().cloned(),
+        ),
+        _ => (BTreeMap::new(), None),
     };
     CompletedFileOutput {
         durable_locations: completion
@@ -865,6 +844,7 @@ fn completed_output(
         rows_written: completion.rows_written(),
         bytes_written: objects.iter().map(UploadedObject::bytes_written).sum(),
         hashes,
+        gcs,
         partition_fields,
     }
 }
@@ -1075,7 +1055,10 @@ mod tests {
                 template: OutputTargetTemplate::new(pattern.to_string_lossy().into_owned())
                     .unwrap(),
                 exclude_columns: Vec::new(),
-                preparation: OutputPreparation::new(ExistingOutput::Allow, false),
+                preparation: OutputPreparation::new(
+                    silk_chiffon_storage::ExistingOutput::Allow,
+                    false,
+                ),
             },
             strategy,
             max_open: NonZeroUsize::new(limit).unwrap(),
@@ -1109,7 +1092,7 @@ mod tests {
 
         assert_eq!(aborts.load(Ordering::SeqCst), 1);
         assert!(failure.report().outputs().is_empty());
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(message.contains("primary write failure"), "{message}");
         assert!(message.contains("cleanup failure"), "{message}");
     }
@@ -1227,7 +1210,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"
@@ -1277,11 +1260,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            failure
-                .to_string()
-                .contains("scripted open failure for b.arrow")
-        );
+        assert!(format!("{:#}", failure.primary).contains("scripted open failure for b.arrow"));
         assert!(failure.report().outputs().is_empty());
         let state = state.lock().unwrap();
         assert_eq!(state.active, 0);
@@ -1317,7 +1296,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        let message = failure.to_string();
+        let message = format!("{:#}", failure.primary);
         assert!(
             message.contains("scripted finish failure for b.arrow"),
             "{message}"
